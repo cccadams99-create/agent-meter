@@ -131,8 +131,10 @@ test('Read aloud speaks when switched on and is remembered', async ($, on) => {
     stored[e.key] = e.value
     return { value: { isSet: true, version: 1 } }
   })
+  // This computer has only the stock British voice: better ones are refused.
   on('audio.speak', (_, e) => {
-    spoken.push(e.text)
+    if (e.voice !== 'Daniel') throw new Error('voice not installed')
+    spoken.push(`${e.voice}: ${e.text}`)
     return { value: { via: 'system' as const } }
   })
   let ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
@@ -147,7 +149,7 @@ test('Read aloud speaks when switched on and is remembered', async ($, on) => {
   await ui.press({ key: 'speak' })
   await ui.unmount()
   expect(stored.speak).toBe(true)
-  expect(spoken).toEqual(['Okay, I will read the bubbles out loud.'])
+  expect(spoken).toEqual(['Daniel: Okay, I will read the bubbles out loud.'])
 })
 
 test('empty state', async $ => {

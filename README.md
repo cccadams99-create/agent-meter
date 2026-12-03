@@ -13,8 +13,10 @@ little robot, so you can watch your agents work.
   short sentence a non-coder can follow ("I'm making the search box show results as you type"),
   and gives a short wrap-up when the agent finishes. Untick **Simple-words summaries** and the
   bubbles show the agent's own words instead, with no extra model calls.
-- **Read aloud:** each new bubble is spoken with your computer's built-in voice. Untick
-  **Read aloud** for silence.
+- **Read aloud:** each new bubble is spoken in a British male voice (macOS's "Daniel"). For a much
+  more natural voice, download **Jamie (Premium)** or **Daniel (Enhanced)** in System Settings →
+  Accessibility → Spoken Content → System Voice → Manage Voices; the panel picks the best one you
+  have. Untick **Read aloud** for silence.
 - **The main agent too:** the Claude you're talking to gets its own robot (with a gold star), showing
   whether it's working or waiting for you, what it has cost, and a simple summary of what it just told you. Untick
   **Show main agent** to hide it.

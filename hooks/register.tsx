@@ -262,15 +262,38 @@ export const register: Register = on => {
   // Reading bubbles aloud: at most two waiting, and never the same words twice in a row.
   let speaking = 0
   const lastSpoken = new Map<string, string>()
-  const voice = (speak: (text: string) => Promise<unknown>, id: string, text: string, who?: string) => {
+  // British male voices, best first; the first one this computer has is kept. The premium and
+  // enhanced ones are free downloads in the system's voice settings; "Daniel" ships with macOS.
+  const VOICES = ['Jamie (Premium)', 'Daniel (Enhanced)', 'Jamie (Enhanced)', 'Oliver (Enhanced)', 'Daniel']
+  let voiceAt = 0 // index into VOICES; past the end, the system's default voice
+  const voice = (
+    speak: (text: string, voice?: string) => Promise<unknown>,
+    id: string,
+    text: string,
+    who?: string,
+  ) => {
     if (!text || lastSpoken.get(id) === text || speaking >= 2) return
     lastSpoken.set(id, text)
     speaking++
-    void speak(who ? `${who}: ${text}` : text)
-      .catch(() => undefined)
-      .finally(() => {
+    const line = who ? `${who}: ${text}` : text
+    void (async () => {
+      try {
+        // A voice that is not installed is refused at once: move down the list.
+        while (voiceAt < VOICES.length) {
+          try {
+            await speak(line, VOICES[voiceAt])
+            return
+          } catch {
+            voiceAt++
+          }
+        }
+        await speak(line)
+      } catch {
+        // no synthesizer here: stay silent
+      } finally {
         speaking--
-      })
+      }
+    })()
   }
 
   on('session.start', async ($, e, next) => {
@@ -336,7 +359,7 @@ export const register: Register = on => {
           const text = own ? clip(own, 200) : (actions.at(-1) ?? '')
           if (text && (await stillOn())) {
             await say(id, text, false, false)
-            if (p.speak) voice(t => $.audio.speak(t), id, text, who)
+            if (p.speak) voice((t, v) => $.audio.speak(t, v ? { voice: v } : undefined), id, text, who)
           }
           return
         }
@@ -361,7 +384,7 @@ export const register: Register = on => {
           }))
           const text = clip(oneLine(r.text).replace(/^["“]|["”]$/g, ''), 220)
           await say(id, text, true, false)
-          if (p.speak) voice(t => $.audio.speak(t), id, text, who)
+          if (p.speak) voice((t, v) => $.audio.speak(t, v ? { voice: v } : undefined), id, text, who)
         } else if (own) {
           await say(id, clip(own, 200), false, false)
         }
@@ -589,7 +612,7 @@ export const register: Register = on => {
               }))
               const text = clip(oneLine(res.text).replace(/^["“]|["”]$/g, ''), 260)
               await put(text, true)
-              if (p.speak) voice(t => $.audio.speak(t), MAIN, text)
+              if (p.speak) voice((t, v) => $.audio.speak(t, v ? { voice: v } : undefined), MAIN, text)
             } else {
               await put(clip(answer, 220), false)
             }
@@ -641,7 +664,7 @@ export const register: Register = on => {
             }))
             const said = clip(oneLine(res.text).replace(/^["“]|["”]$/g, ''), 260)
             await put(said, true)
-            if (p.speak) voice(t => $.audio.speak(t), id, said, (await read($, agents))[id]?.description)
+            if (p.speak) voice((t, v) => $.audio.speak(t, v ? { voice: v } : undefined), id, said, (await read($, agents))[id]?.description)
           } else {
             await put(clip(oneLine(text), 240), false)
           }
@@ -946,7 +969,7 @@ export const register: Register = on => {
               const next = !pref.speak
               await update($, prefs, p => ({ ...p, speak: next }))
               await $.store.set('speak', next)
-              if (next) voice(t => $.audio.speak(t), 'check', 'Okay, I will read the bubbles out loud.')
+              if (next) voice((t, v) => $.audio.speak(t, v ? { voice: v } : undefined), 'check', 'Okay, I will read the bubbles out loud.')
               else lastSpoken.delete('check')
             }}
           >
