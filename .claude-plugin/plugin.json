@@ -1,0 +1,7 @@
+{
+  "name": "agent-meter",
+  "version": "0.2.0",
+  "description": "Live pane of your subagents as little robots: model, status, tokens, dollars, and plain-English speech bubbles of what each is doing",
+  "license": "MIT",
+  "types": "./types/index.d.ts"
+}

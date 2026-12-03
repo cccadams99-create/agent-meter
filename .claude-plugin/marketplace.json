@@ -1,0 +1,13 @@
+{
+  "name": "agent-meter",
+  "description": "Agent Meter: watch your Claude Code subagents as little robots, with live cost, tokens and plain-English speech bubbles.",
+  "owner": {
+    "name": "Agent Meter contributors"
+  },
+  "plugins": [
+    {
+      "name": "agent-meter",
+      "source": "./"
+    }
+  ]
+}
