@@ -9,12 +9,14 @@ little robot, so you can watch your agents work.
 - **Cost for the whole session:** what the session has cost so far, how much of that the agents
   spent, the current spend per minute, and a cost split by model. Each agent shows its own cost,
   tokens, elapsed time and a small activity graph.
-- **Speech bubbles:** every ~15 seconds Haiku turns an agent's own notes and recent steps into one
-  plain-English sentence ("I'm wiring the search box to the results list now"), and gives a short
-  wrap-up when the agent finishes. Untick **Plain-English narration** and the bubbles show
-  the agent's own words instead, with no extra model calls.
+- **Speech bubbles in simple words:** every ~15 seconds Haiku turns what an agent is doing into one
+  short sentence a non-coder can follow ("I'm making the search box show results as you type"),
+  and gives a short wrap-up when the agent finishes. Untick **Simple-words summaries** and the
+  bubbles show the agent's own words instead, with no extra model calls.
+- **Read aloud:** each new bubble is spoken with your computer's built-in voice. Untick
+  **Read aloud** for silence.
 - **The main agent too:** the Claude you're talking to gets its own robot (with a gold star), showing
-  whether it's working or waiting for you, what it has cost, and its latest words. Untick
+  whether it's working or waiting for you, what it has cost, and a simple summary of what it just told you. Untick
   **Show main agent** to hide it.
 - **Details:** open any agent's card to see how full its memory is, a token breakdown, which files
   it changed and what it said earlier.

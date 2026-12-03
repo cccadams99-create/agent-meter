@@ -15,8 +15,8 @@ const narrator = atom(
 )
 const prefs = atom(
   { plugin: 'agent-meter', key: 'prefs' } as const,
-  { narrate: true, showMain: true, open: {} },
-  { shape: 'prefs-2' },
+  { narrate: true, speak: true, showMain: true, open: {} },
+  { shape: 'prefs-3' },
 )
 const session = atom({ plugin: 'agent-meter', key: 'session' } as const, { usd: 0 }, { shape: 'session-1' })
 const EMPTY_MAIN: MainRow = {
@@ -38,6 +38,15 @@ const main = atom({ plugin: 'agent-meter', key: 'main' } as const, EMPTY_MAIN, {
 const MAIN = 'main'
 
 const DONE = new Set(['completed', 'failed', 'killed'])
+
+/** How every bubble is worded: for someone who has never written code. */
+const SIMPLE =
+  'You explain what an AI helper is doing to someone who has never written code. ' +
+  'Speak AS the helper, first person, warm and friendly, the way you would tell a friend. ' +
+  'Use short everyday words. Never mention files, code, functions, commands, tools, tests, or any technical ' +
+  'term or name; describe the goal in real-world terms instead (for example "making the buttons look nicer" ' +
+  'or "double-checking my work for mistakes"). Never invent progress the notes do not show. ' +
+  'Reply with the sentence(s) only, no quotes.'
 const NARRATE_EVERY_MS = 15_000
 const TALKING_MS = 6_000
 const BUDGET_STEPS = [1, 5, 10, 25, 50, 100, 250]
@@ -250,7 +259,19 @@ export const register: Register = on => {
   const spendLog: { t: number; usd: number }[] = [] // agents' total over the last minute
   let budgetIdx = -1
   let ratePerMin = 0
-  let mainDirty = false // the main conversation did something since its bubble was last read
+  // Reading bubbles aloud: at most two waiting, and never the same words twice in a row.
+  let speaking = 0
+  const lastSpoken = new Map<string, string>()
+  const voice = (speak: (text: string) => Promise<unknown>, id: string, text: string, who?: string) => {
+    if (!text || lastSpoken.get(id) === text || speaking >= 2) return
+    lastSpoken.set(id, text)
+    speaking++
+    void speak(who ? `${who}: ${text}` : text)
+      .catch(() => undefined)
+      .finally(() => {
+        speaking--
+      })
+  }
 
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'agent-meter', description: 'Open the live agent meter pane' })
@@ -259,6 +280,8 @@ export const register: Register = on => {
     // The narration switch is remembered across sessions.
     const stored = await $.store.get('narrate')
     if (typeof stored === 'boolean') await update($, prefs, p => ({ ...p, narrate: stored }))
+    const storedSpeak = await $.store.get('speak')
+    if (typeof storedSpeak === 'boolean') await update($, prefs, p => ({ ...p, speak: storedSpeak }))
     const storedMain = await $.store.get('showMain')
     if (typeof storedMain === 'boolean') await update($, prefs, p => ({ ...p, showMain: storedMain }))
     try {
@@ -299,15 +322,22 @@ export const register: Register = on => {
       return ''
     }
 
-    const narrate = async (id: string, row: AgentRow, actions: string[]) => {
+    const narrate = async (id: string, task: string, actions: string[]) => {
       inFlight.add(id)
+      const isMe = id === MAIN
+      const who = isMe ? undefined : task
+      // A bubble for the main conversation is dropped if its turn ended meanwhile: the wrap-up wins.
+      const stillOn = async () => !isMe || (await read($, main)).isWorking
       try {
-        const own = await ownWords(id)
+        const own = await ownWords(isMe ? undefined : id)
         const p = await read($, prefs)
         if (!p.narrate) {
           // Narration is off: show the agent's own words, or its latest step.
           const text = own ? clip(own, 200) : (actions.at(-1) ?? '')
-          if (text) await say(id, text, false, false)
+          if (text && (await stillOn())) {
+            await say(id, text, false, false)
+            if (p.speak) voice(t => $.audio.speak(t), id, text, who)
+          }
           return
         }
         const r = await $.model.complete({
@@ -315,24 +345,23 @@ export const register: Register = on => {
           effort: 'low',
           maxTokens: 120,
           timeoutMs: 12_000,
-          system:
-            'You narrate for a busy person who is watching AI coding agents work. ' +
-            'Speak AS the agent, first person, warm and plain, like a coworker giving a quick update. ' +
-            'Say what is being done and why it matters; no file paths, no code, no jargon unless unavoidable. ' +
-            'Never invent progress that the notes do not show. Reply with the sentence only, no quotes.',
+          system: SIMPLE,
           prompt:
-            `Your task: ${row.description}\n` +
+            `Your task: ${task}\n` +
             (own ? `What you last said to yourself: ${clip(own, 600)}\n` : '') +
             `What you just did, oldest first:\n- ${actions.slice(-8).join('\n- ') || '(nothing yet)'}\n\n` +
-            'In ONE short sentence (max 20 words), tell the person what you are working on right now.',
+            'In ONE short sentence (max 20 words), tell the person what you are working on right now, in the simplest everyday words.',
         })
+        if (!(await stillOn())) return
         if (r.isAnswered && r.text.trim()) {
           await update($, narrator, n => ({
             calls: n.calls + 1,
             input: n.input + r.usage.input_tokens + r.usage.cache_read_input_tokens + r.usage.cache_creation_input_tokens,
             output: n.output + r.usage.output_tokens,
           }))
-          await say(id, clip(oneLine(r.text).replace(/^["“]|["”]$/g, ''), 220), true, false)
+          const text = clip(oneLine(r.text).replace(/^["“]|["”]$/g, ''), 220)
+          await say(id, text, true, false)
+          if (p.speak) voice(t => $.audio.speak(t), id, text, who)
         } else if (own) {
           await say(id, clip(own, 200), false, false)
         }
@@ -407,13 +436,6 @@ export const register: Register = on => {
           // no ledger on this host
         }
 
-        // The main conversation's bubble is its own latest words: no model call.
-        if (mainDirty) {
-          mainDirty = false
-          const own = await ownWords(undefined)
-          if (own) await say(MAIN, clip(own, 220), false, false)
-        }
-
         // Spend rate over the last minute, while anything is running.
         spendLog.push({ t: now, usd: spent })
         while (spendLog.length > 1 && now - (spendLog[0]?.t ?? now) > 60_000) spendLog.shift()
@@ -437,14 +459,22 @@ export const register: Register = on => {
         // Speech bubbles: agents with fresh activity, at most every NARRATE_EVERY_MS each, two at a time.
         for (const [id, actions] of dirty) {
           if (inFlight.size >= 2) break
-          const row = rows[id]
-          if (!row || DONE.has(row.status) || inFlight.has(id) || actions.length === 0) continue
+          if (inFlight.has(id) || actions.length === 0) continue
           const last = lastNarrated.get(id)
           // The first bubble comes quickly; later ones are spaced out.
           if (last !== undefined && now - last < NARRATE_EVERY_MS) continue
+          if (id === MAIN) {
+            // The main conversation gets bubbles while its turn runs.
+            if (!(await read($, main)).isWorking) continue
+            dirty.set(id, [])
+            void narrate(id, 'Helping the person in the main chat', actions)
+            continue
+          }
+          const row = rows[id]
+          if (!row || DONE.has(row.status)) continue
           if (last === undefined && now - row.startTime < 3000) continue
           dirty.set(id, [])
-          void narrate(id, row, actions)
+          void narrate(id, row.description, actions)
         }
 
         const live = all.filter(r => !DONE.has(r.status)).length
@@ -483,7 +513,7 @@ export const register: Register = on => {
       const tool = String(input.tool ?? '')
       const file = tool === 'Edit' || tool === 'MultiEdit' || tool === 'Write' ? base(input.file_path) : ''
       const now = Date.now()
-      mainDirty = true
+      dirty.set(MAIN, [...(dirty.get(MAIN) ?? []), action].slice(-12))
       await update($, talk, prev => {
         const cur = prev[MAIN] ?? EMPTY_TALK
         const files = file && !cur.files.includes(file) ? [...cur.files, file].slice(-12) : cur.files
@@ -518,16 +548,55 @@ export const register: Register = on => {
         cacheRead: m.cacheRead + (u?.cache_read_input_tokens ?? 0),
         cacheWrite: m.cacheWrite + (u?.cache_creation_input_tokens ?? 0),
       }))
-      mainDirty = false
+      dirty.set(MAIN, [])
+      lastNarrated.set(MAIN, now)
       const answer = oneLine(e.answer)
       if (answer) {
-        await update($, talk, prev => {
-          const cur = prev[MAIN] ?? EMPTY_TALK
-          const text = clip(answer, 220)
-          if (cur.say === text) return prev
-          const log: Said[] = cur.say ? [...cur.log, { text: cur.say, at: cur.sayAt }].slice(-4) : cur.log
-          return { ...prev, [MAIN]: { ...cur, say: text, sayAt: now, isNarrated: false, isFinal: false, log } }
-        })
+        // Sum up the reply in simple words, off the turn's own path.
+        void (async () => {
+          const put = async (text: string, isNarrated: boolean) => {
+            const at = Date.now()
+            await update($, talk, prev => {
+              const cur = prev[MAIN] ?? EMPTY_TALK
+              if (cur.say === text) return prev
+              const log: Said[] = cur.say ? [...cur.log, { text: cur.say, at: cur.sayAt }].slice(-4) : cur.log
+              return { ...prev, [MAIN]: { ...cur, say: text, sayAt: at, isNarrated, isFinal: false, log } }
+            })
+          }
+          try {
+            const p = await read($, prefs)
+            if (!p.narrate) {
+              await put(clip(answer, 220), false)
+              return
+            }
+            const res = await $.model.complete({
+              model: 'haiku',
+              effort: 'low',
+              maxTokens: 140,
+              timeoutMs: 15_000,
+              system: SIMPLE,
+              prompt:
+                `Here is the reply you just gave the person:\n"""\n${clip(e.answer, 4000)}\n"""\n\n` +
+                'In 1-2 short sentences (max 35 words), sum up what you told them and what, if anything, you need from them, in the simplest everyday words.',
+            })
+            // A newer turn may have started while this was being written.
+            if ((await read($, main)).isWorking) return
+            if (res.isAnswered && res.text.trim()) {
+              await update($, narrator, n => ({
+                calls: n.calls + 1,
+                input: n.input + res.usage.input_tokens + res.usage.cache_read_input_tokens + res.usage.cache_creation_input_tokens,
+                output: n.output + res.usage.output_tokens,
+              }))
+              const text = clip(oneLine(res.text).replace(/^["“]|["”]$/g, ''), 260)
+              await put(text, true)
+              if (p.speak) voice(t => $.audio.speak(t), MAIN, text)
+            } else {
+              await put(clip(answer, 220), false)
+            }
+          } catch {
+            // narration is best-effort
+          }
+        })()
       }
     }
     return r
@@ -559,12 +628,10 @@ export const register: Register = on => {
             effort: 'low',
             maxTokens: 140,
             timeoutMs: 15_000,
-            system:
-              'You narrate for a busy person watching AI coding agents. Speak AS the agent, first person, warm and plain. ' +
-              'No file paths or code. If the report mentions a problem or something left undone, say so. Reply with the sentence(s) only.',
+            system: SIMPLE + ' If the report mentions a problem or something left undone, say so plainly.',
             prompt:
               `You just finished (status: ${e.status}). Your final report was:\n"""\n${clip(text, 4000)}\n"""\n\n` +
-              'In 1-2 short sentences (max 35 words), tell the person what you got done and anything they should know.',
+              'In 1-2 short sentences (max 35 words), tell the person what you got done and anything they should know, in the simplest everyday words.',
           })
           if (res.isAnswered && res.text.trim()) {
             await update($, narrator, n => ({
@@ -572,7 +639,9 @@ export const register: Register = on => {
               input: n.input + res.usage.input_tokens + res.usage.cache_read_input_tokens + res.usage.cache_creation_input_tokens,
               output: n.output + res.usage.output_tokens,
             }))
-            await put(clip(oneLine(res.text), 260), true)
+            const said = clip(oneLine(res.text).replace(/^["“]|["”]$/g, ''), 260)
+            await put(said, true)
+            if (p.speak) voice(t => $.audio.speak(t), id, said, (await read($, agents))[id]?.description)
           } else {
             await put(clip(oneLine(text), 240), false)
           }
@@ -868,7 +937,20 @@ export const register: Register = on => {
               await $.store.set('narrate', next)
             }}
           >
-            {pref.narrate ? '☑' : '☐'} Plain-English narration
+            {pref.narrate ? '☑' : '☐'} Simple-words summaries
+          </Button>
+          <Button
+            key="speak"
+            plain
+            onPress={async () => {
+              const next = !pref.speak
+              await update($, prefs, p => ({ ...p, speak: next }))
+              await $.store.set('speak', next)
+              if (next) voice(t => $.audio.speak(t), 'check', 'Okay, I will read the bubbles out loud.')
+              else lastSpoken.delete('check')
+            }}
+          >
+            {pref.speak ? '☑' : '☐'} Read aloud
           </Button>
         </Box>
 

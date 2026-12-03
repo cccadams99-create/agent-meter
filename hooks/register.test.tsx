@@ -90,12 +90,12 @@ test('the narration switch flips and is remembered', async ($, on) => {
     return { value: { isSet: true, version: 1 } }
   })
   let ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect((await ui.find({ key: 'narrate' }))?.text).toBe('☑ Plain-English narration')
+  expect((await ui.find({ key: 'narrate' }))?.text).toBe('☑ Simple-words summaries')
   await ui.press({ key: 'narrate' })
   await ui.unmount()
 
   ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect((await ui.find({ key: 'narrate' }))?.text).toBe('☐ Plain-English narration')
+  expect((await ui.find({ key: 'narrate' }))?.text).toBe('☐ Simple-words summaries')
   expect(stored.narrate).toBe(false)
   await ui.unmount()
 })
@@ -121,6 +121,33 @@ test('the main agent shows by default and the checkbox hides it', async ($, on) 
   expect((await ui.find({ key: 'showMain' }))?.text).toBe('☐ Show main agent')
   expect(stored.showMain).toBe(false)
   await ui.unmount()
+})
+
+test('Read aloud speaks when switched on and is remembered', async ($, on) => {
+  seed(on)
+  const stored: Record<string, unknown> = {}
+  const spoken: string[] = []
+  on('store.set', (_, e) => {
+    stored[e.key] = e.value
+    return { value: { isSet: true, version: 1 } }
+  })
+  on('audio.speak', (_, e) => {
+    spoken.push(e.text)
+    return { value: { via: 'system' as const } }
+  })
+  let ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ key: 'speak' }))?.text).toBe('☑ Read aloud')
+  await ui.press({ key: 'speak' })
+  await ui.unmount()
+  expect(stored.speak).toBe(false)
+  expect(spoken.length).toBe(0)
+
+  ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ key: 'speak' }))?.text).toBe('☐ Read aloud')
+  await ui.press({ key: 'speak' })
+  await ui.unmount()
+  expect(stored.speak).toBe(true)
+  expect(spoken).toEqual(['Okay, I will read the bubbles out loud.'])
 })
 
 test('empty state', async $ => {
