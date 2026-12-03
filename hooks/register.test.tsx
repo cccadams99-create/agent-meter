@@ -123,42 +123,6 @@ test('the main agent shows by default and the checkbox hides it', async ($, on) 
   await ui.unmount()
 })
 
-test('Read aloud speaks when switched on and is remembered', async ($, on) => {
-  seed(on)
-  const stored: Record<string, unknown> = {}
-  const spoken: string[] = []
-  on('store.set', (_, e) => {
-    stored[e.key] = e.value
-    return { value: { isSet: true, version: 1 } }
-  })
-  // This Mac lists only the stock British voice, and speaks any other name in its default voice
-  // without complaint: the panel must ask for "Daniel" by name.
-  on('process.run', () => ({
-    value: {
-      exitCode: 0,
-      stdout: 'Samantha            en_US    # Hello!\nDaniel              en_GB    # Hello!\nEddy (English (UK)) en_GB    # Hello!\n',
-      stderr: '',
-    },
-  }))
-  on('audio.speak', (_, e) => {
-    spoken.push(`${e.voice}: ${e.text}`)
-    return { value: { via: 'system' as const } }
-  })
-  let ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect((await ui.find({ key: 'speak' }))?.text).toBe('☑ Read aloud')
-  await ui.press({ key: 'speak' })
-  await ui.unmount()
-  expect(stored.speak).toBe(false)
-  expect(spoken.length).toBe(0)
-
-  ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
-  expect((await ui.find({ key: 'speak' }))?.text).toBe('☐ Read aloud')
-  await ui.press({ key: 'speak' })
-  await ui.unmount()
-  expect(stored.speak).toBe(true)
-  expect(spoken).toEqual(['Daniel: Okay, I will read the bubbles out loud.'])
-})
-
 test('empty state', async $ => {
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   expect(await ui.find({ type: 'Text', text: /No subagents yet/ })).toBeTruthy()

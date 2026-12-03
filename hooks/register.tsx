@@ -15,8 +15,8 @@ const narrator = atom(
 )
 const prefs = atom(
   { plugin: 'agent-meter', key: 'prefs' } as const,
-  { narrate: true, speak: true, showMain: true, open: {} },
-  { shape: 'prefs-3' },
+  { narrate: true, showMain: true, open: {} },
+  { shape: 'prefs-4' },
 )
 const session = atom({ plugin: 'agent-meter', key: 'session' } as const, { usd: 0 }, { shape: 'session-1' })
 const EMPTY_MAIN: MainRow = {
@@ -259,66 +259,6 @@ export const register: Register = on => {
   const spendLog: { t: number; usd: number }[] = [] // agents' total over the last minute
   let budgetIdx = -1
   let ratePerMin = 0
-  // Reading bubbles aloud: at most two waiting, and never the same words twice in a row.
-  let speaking = 0
-  const lastSpoken = new Map<string, string>()
-  // British male voices, best first; the first one this computer has is kept. The premium and
-  // enhanced ones are free downloads in the system's voice settings; "Daniel" ships with macOS.
-  const VOICES = ['Jamie (Premium)', 'Daniel (Enhanced)', 'Jamie (Enhanced)', 'Oliver (Enhanced)', 'Daniel']
-  let voiceAt = 0 // index into VOICES; past the end, the system's default voice
-  // macOS speaks with its default voice, without complaint, when asked for one it does not have,
-  // so the installed voices are listed first (re-listed every minute, to notice a new download).
-  let listedAt = 0
-  const pickVoice = async (list: () => Promise<{ exitCode: number; stdout: string }>) => {
-    if (Date.now() - listedAt < 60_000) return
-    listedAt = Date.now()
-    try {
-      const { exitCode, stdout } = await list()
-      if (exitCode !== 0) return
-      const have = new Set<string>()
-      for (const row of stdout.split('\n')) {
-        const name = /^(.+?)\s+[a-z]{2}_[A-Z0-9]+\s+#/.exec(row)?.[1]
-        if (name) have.add(name)
-      }
-      if (!have.size) return
-      const at = VOICES.findIndex(v => have.has(v))
-      voiceAt = at < 0 ? VOICES.length : at
-    } catch {
-      // no `say` here (not a Mac): fall back to trying each voice in turn
-    }
-  }
-  const voice = (
-    speak: (text: string, voice?: string) => Promise<unknown>,
-    list: () => Promise<{ exitCode: number; stdout: string }>,
-    id: string,
-    text: string,
-    who?: string,
-  ) => {
-    if (!text || lastSpoken.get(id) === text || speaking >= 2) return
-    lastSpoken.set(id, text)
-    speaking++
-    const line = who ? `${who}: ${text}` : text
-    void (async () => {
-      try {
-        await pickVoice(list)
-        // A voice that is not installed is refused at once: move down the list.
-        while (voiceAt < VOICES.length) {
-          try {
-            await speak(line, VOICES[voiceAt])
-            return
-          } catch {
-            voiceAt++
-          }
-        }
-        await speak(line)
-      } catch {
-        // no synthesizer here: stay silent
-      } finally {
-        speaking--
-      }
-    })()
-  }
-
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: 'agent-meter', description: 'Open the live agent meter pane' })
     void $.ui.open({ id: PANE, title: TITLE })
@@ -326,8 +266,6 @@ export const register: Register = on => {
     // The narration switch is remembered across sessions.
     const stored = await $.store.get('narrate')
     if (typeof stored === 'boolean') await update($, prefs, p => ({ ...p, narrate: stored }))
-    const storedSpeak = await $.store.get('speak')
-    if (typeof storedSpeak === 'boolean') await update($, prefs, p => ({ ...p, speak: storedSpeak }))
     const storedMain = await $.store.get('showMain')
     if (typeof storedMain === 'boolean') await update($, prefs, p => ({ ...p, showMain: storedMain }))
     try {
@@ -382,7 +320,6 @@ export const register: Register = on => {
           const text = own ? clip(own, 200) : (actions.at(-1) ?? '')
           if (text && (await stillOn())) {
             await say(id, text, false, false)
-            if (p.speak) voice((t, v) => $.audio.speak(t, v ? { voice: v } : undefined), () => $.process.run(['say', '-v', '?']), id, text, who)
           }
           return
         }
@@ -407,7 +344,6 @@ export const register: Register = on => {
           }))
           const text = clip(oneLine(r.text).replace(/^["“]|["”]$/g, ''), 220)
           await say(id, text, true, false)
-          if (p.speak) voice((t, v) => $.audio.speak(t, v ? { voice: v } : undefined), () => $.process.run(['say', '-v', '?']), id, text, who)
         } else if (own) {
           await say(id, clip(own, 200), false, false)
         }
@@ -635,7 +571,6 @@ export const register: Register = on => {
               }))
               const text = clip(oneLine(res.text).replace(/^["“]|["”]$/g, ''), 260)
               await put(text, true)
-              if (p.speak) voice((t, v) => $.audio.speak(t, v ? { voice: v } : undefined), () => $.process.run(['say', '-v', '?']), MAIN, text)
             } else {
               await put(clip(answer, 220), false)
             }
@@ -687,7 +622,6 @@ export const register: Register = on => {
             }))
             const said = clip(oneLine(res.text).replace(/^["“]|["”]$/g, ''), 260)
             await put(said, true)
-            if (p.speak) voice((t, v) => $.audio.speak(t, v ? { voice: v } : undefined), () => $.process.run(['say', '-v', '?']), id, said, (await read($, agents))[id]?.description)
           } else {
             await put(clip(oneLine(text), 240), false)
           }
@@ -984,19 +918,6 @@ export const register: Register = on => {
             }}
           >
             {pref.narrate ? '☑' : '☐'} Simple-words summaries
-          </Button>
-          <Button
-            key="speak"
-            plain
-            onPress={async () => {
-              const next = !pref.speak
-              await update($, prefs, p => ({ ...p, speak: next }))
-              await $.store.set('speak', next)
-              if (next) voice((t, v) => $.audio.speak(t, v ? { voice: v } : undefined), () => $.process.run(['say', '-v', '?']), 'check', 'Okay, I will read the bubbles out loud.')
-              else lastSpoken.delete('check')
-            }}
-          >
-            {pref.speak ? '☑' : '☐'} Read aloud
           </Button>
         </Box>
 

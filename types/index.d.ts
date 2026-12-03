@@ -34,7 +34,7 @@ export type Talk = {
 }
 
 export type NarratorUsage = { calls: number; input: number; output: number }
-export type Prefs = { narrate: boolean; speak: boolean; showMain: boolean; open: Record<string, boolean> }
+export type Prefs = { narrate: boolean; showMain: boolean; open: Record<string, boolean> }
 
 /** The main conversation: the Claude the person is talking to. */
 export type MainRow = {
