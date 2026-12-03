@@ -131,9 +131,16 @@ test('Read aloud speaks when switched on and is remembered', async ($, on) => {
     stored[e.key] = e.value
     return { value: { isSet: true, version: 1 } }
   })
-  // This computer has only the stock British voice: better ones are refused.
+  // This Mac lists only the stock British voice, and speaks any other name in its default voice
+  // without complaint: the panel must ask for "Daniel" by name.
+  on('process.run', () => ({
+    value: {
+      exitCode: 0,
+      stdout: 'Samantha            en_US    # Hello!\nDaniel              en_GB    # Hello!\nEddy (English (UK)) en_GB    # Hello!\n',
+      stderr: '',
+    },
+  }))
   on('audio.speak', (_, e) => {
-    if (e.voice !== 'Daniel') throw new Error('voice not installed')
     spoken.push(`${e.voice}: ${e.text}`)
     return { value: { via: 'system' as const } }
   })
