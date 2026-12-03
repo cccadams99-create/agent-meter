@@ -3,14 +3,23 @@
 A live side panel for [Claude Code](https://claude.com/claude-code) that shows every subagent as a
 little robot, so you can watch your agents work.
 
-- **Robot avatars, colored by model:** violet for Sonnet, teal for Haiku, amber for Opus. They blink
-  and pulse while working, talk while they have something to say, and smile when they finish.
-- **Cost and tokens:** total dollars spent, tokens in and out, and a cost split by model, plus each
-  agent's own tokens, cost and elapsed time.
-- **Speech bubbles:** every ~15 seconds Haiku turns an agent's recent steps into one plain-English
-  sentence ("I'm drawing the cherry and lucky-seven pictures for the reels now"), and gives a short
-  wrap-up when the agent finishes. The narrator's own token use is shown separately.
-- **Status line:** how many agents are working and the total spent.
+- **Robot avatars, colored by model:** violet for Sonnet, teal for Haiku, amber for Opus. Each agent
+  gets its own robot (different heads and antennas). They bob and blink while working, talk while
+  they have something to say, and get a green tick when they finish.
+- **Cost for the whole session:** what the session has cost so far, how much of that the agents
+  spent, the current spend per minute, and a cost split by model. Each agent shows its own cost,
+  tokens, elapsed time and a small activity graph.
+- **Speech bubbles:** every ~15 seconds Haiku turns an agent's own notes and recent steps into one
+  plain-English sentence ("I'm wiring the search box to the results list now"), and gives a short
+  wrap-up when the agent finishes. Untick **Plain-English narration** and the bubbles show
+  the agent's own words instead, with no extra model calls.
+- **The main agent too:** the Claude you're talking to gets its own robot (with a gold star), showing
+  whether it's working or waiting for you, what it has cost, and its latest words. Untick
+  **Show main agent** to hide it.
+- **Details:** open any agent's card to see how full its memory is, a token breakdown, which files
+  it changed and what it said earlier.
+- **Notifications:** a toast when an agent finishes, and when your agents pass $1, $5, $10 and so on.
+- **Status line:** how many agents are working and what they've spent.
 
 The panel opens by itself at the start of each session. If you close it, type `/agent-meter`.
 
