@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { Register } from 'claude-code'
+import type { EngineInterface, Register } from 'claude-code'
 
 import type { AgentRow, MainRow, NarratorUsage, Prefs, Said, SessionSpend, Talk } from '../types'
 
@@ -49,6 +49,8 @@ const SIMPLE =
   'Reply with the sentence(s) only, no quotes.'
 const NARRATE_EVERY_MS = 15_000
 const TALKING_MS = 6_000
+/** A workflow agent that has shown no sign of life for this long is taken as stopped. */
+const WORKFLOW_SILENT_MS = 10 * 60_000
 const BUDGET_STEPS = [1, 5, 10, 25, 50, 100, 250]
 
 // ---------- formatting ----------
@@ -249,6 +251,49 @@ const tailSvg = (fill: string, stroke: string) =>
 
 // ---------- module ----------
 
+/** An agent's final words, turned into a plain-English wrap-up. */
+async function wrapUp($: EngineInterface, id: string, text: string, status: string): Promise<void> {
+  if (!text) return
+  const put = async (said: string, isNarrated: boolean) => {
+    const now = Date.now()
+    await update($, talk, prev => {
+      const cur = prev[id] ?? EMPTY_TALK
+      const log: Said[] = cur.say ? [...cur.log, { text: cur.say, at: cur.sayAt }].slice(-4) : cur.log
+      return { ...prev, [id]: { ...cur, say: said, sayAt: now, isNarrated, isFinal: true, log } }
+    })
+  }
+  try {
+    const p = await read($, prefs)
+    if (!p.narrate) {
+      await put(clip(oneLine(text), 240), false)
+      return
+    }
+    const res = await $.model.complete({
+      model: 'haiku',
+      effort: 'low',
+      maxTokens: 140,
+      timeoutMs: 15_000,
+      system: SIMPLE + ' If the report mentions a problem or something left undone, say so plainly.',
+      prompt:
+        `You just finished (status: ${status}). Your final report was:\n"""\n${clip(text, 4000)}\n"""\n\n` +
+        'In 1-2 short sentences (max 35 words), tell the person what you got done and anything they should know, in the simplest everyday words.',
+    })
+    if (res.isAnswered && res.text.trim()) {
+      await update($, narrator, n => ({
+        calls: n.calls + 1,
+        input: n.input + res.usage.input_tokens + res.usage.cache_read_input_tokens + res.usage.cache_creation_input_tokens,
+        output: n.output + res.usage.output_tokens,
+      }))
+      const said = clip(oneLine(res.text).replace(/^["“]|["”]$/g, ''), 260)
+      await put(said, true)
+    } else {
+      await put(clip(oneLine(text), 240), false)
+    }
+  } catch {
+    // narration is best-effort
+  }
+}
+
 export const register: Register = on => {
   let stopTimer: (() => void) | undefined
   // Bookkeeping that may start over on a reload.
@@ -361,10 +406,10 @@ export const register: Register = on => {
         const now = Date.now()
         const list = await $.agent.list()
         const prev = await read($, agents)
-        const anyLive = list.some(a => !DONE.has(a.status))
+        const anyListed = list.some(a => !DONE.has(a.status))
         const isNew = list.some(a => prev[a.id] === undefined || prev[a.id]?.status !== a.status)
 
-        if (list.length > 0 && (anyLive || isNew)) {
+        if (list.length > 0 && (anyListed || isNew)) {
           await update($, agents, old => {
             const out: Record<string, AgentRow> = { ...old }
             for (const a of list) {
@@ -391,9 +436,25 @@ export const register: Register = on => {
           })
         }
 
+        // No list says when a workflow agent is gone (stopped, retried, run remotely): silence does.
+        const quiet = Object.values(await read($, agents)).filter(
+          r => r.workflow && !DONE.has(r.status) && now - (r.lastSeen ?? r.startTime) > WORKFLOW_SILENT_MS,
+        )
+        if (quiet.length > 0) {
+          await update($, agents, old => {
+            const out: Record<string, AgentRow> = { ...old }
+            for (const q of quiet) {
+              const r = old[q.id]
+              if (r && !DONE.has(r.status)) out[q.id] = { ...r, status: 'killed', endTime: now }
+            }
+            return out
+          })
+        }
+
         const rows = await read($, agents)
         const all = Object.values(rows)
         const spent = all.reduce((n, r) => n + r.usd, 0)
+        const anyLive = all.some(r => !DONE.has(r.status))
 
         // The whole session's cost, the main conversation included.
         try {
@@ -429,6 +490,7 @@ export const register: Register = on => {
         for (const r of all) {
           if (!DONE.has(r.status) || announced.has(r.id)) continue
           announced.add(r.id)
+          if (r.workflow) continue // a workflow can run dozens: no toast each
           const word = r.status === 'completed' ? 'finished' : 'stopped'
           $.ui.toast(`🤖 ${clip(r.description, 40)} ${word} · ${usd(r.usd)} · ${dur((r.endTime ?? now) - r.startTime)}`)
         }
@@ -460,7 +522,7 @@ export const register: Register = on => {
         }
 
         const live = all.filter(r => !DONE.has(r.status)).length
-        $.ui.status(live > 0 ? `🤖 ${live} working · ${usd(spent)}` : all.length ? `🤖 agents ${usd(spent)}` : undefined)
+        $.ui.status(live > 0 ? (spent > 0 ? `🤖 ${live} working · ${usd(spent)}` : `🤖 ${live} working`) : all.length ? `🤖 agents ${usd(spent)}` : undefined)
       })()
     })
     stopTimer = () => timer.cancel()
@@ -488,6 +550,15 @@ export const register: Register = on => {
         const files = file && !cur.files.includes(file) ? [...cur.files, file].slice(-12) : cur.files
         return { ...prev, [id]: { ...cur, action, actionAt: now, steps: cur.steps + 1, files } }
       })
+      // A workflow agent reports its tokens only when it ends: until then its graph follows its steps.
+      if ((await read($, agents))[id]?.workflow) {
+        await update($, agents, old => {
+          const r = old[id]
+          if (!r || !r.workflow || r.status === 'completed') return old
+          const samples = [...r.samples, (r.samples.at(-1) ?? 0) + 1].slice(-16)
+          return { ...old, [id]: { ...r, status: 'running', endTime: undefined, samples, lastSeen: now } }
+        })
+      }
     } else {
       // The main conversation's own step.
       const input = e as unknown as Record<string, unknown>
@@ -510,12 +581,52 @@ export const register: Register = on => {
     if (e.agentId === undefined) {
       const now = Date.now()
       await update($, main, m => ({ ...m, isWorking: true, turnStart: now, samples: [] }))
+    } else {
+      const id = e.agentId
+      if ((await read($, agents))[id]?.workflow) {
+        await update($, agents, old => {
+          const r = old[id]
+          return r && r.workflow ? { ...old, [id]: { ...r, status: 'running', endTime: undefined, lastSeen: Date.now() } } : old
+        })
+      }
     }
     return next(e)
   })
 
   on('turn.complete', async ($, e, next) => {
     const r = await next(e)
+    if (e.agentId !== undefined) {
+      // A workflow agent's run is one turn: its end is the agent finishing.
+      const id = e.agentId
+      if ((await read($, agents))[id]?.workflow) {
+        const now = Date.now()
+        const u = e.usage
+        const status = e.reason === 'answer' ? 'completed' : e.reason === 'aborted' ? 'killed' : 'failed'
+        await update($, agents, old => {
+          const row = old[id]
+          if (!row) return old
+          const input = row.input + (u?.input_tokens ?? 0)
+          const output = row.output + (u?.output_tokens ?? 0)
+          const cacheRead = row.cacheRead + (u?.cache_read_input_tokens ?? 0)
+          const cacheWrite = row.cacheWrite + (u?.cache_creation_input_tokens ?? 0)
+          return {
+            ...old,
+            [id]: { ...row, status, endTime: now, model: u?.model ?? row.model, input, output, cacheRead, cacheWrite },
+          }
+        })
+        dirty.delete(id)
+        const answer = e.answer.trim()
+        if (answer) void wrapUp($, id, answer, status)
+        else {
+          const said = status === 'completed' ? 'All done. I handed my result back.' : 'I was stopped before I finished.'
+          await update($, talk, prev => {
+            const cur = prev[id] ?? EMPTY_TALK
+            const log: Said[] = cur.say ? [...cur.log, { text: cur.say, at: cur.sayAt }].slice(-4) : cur.log
+            return { ...prev, [id]: { ...cur, say: said, sayAt: now, isNarrated: false, isFinal: true, log } }
+          })
+        }
+      }
+    }
     if (e.agentId === undefined) {
       const now = Date.now()
       const u = e.usage
@@ -586,49 +697,41 @@ export const register: Register = on => {
   // When an agent hands in its report, turn it into a plain-English wrap-up.
   on('agent.report', async ($, e, next) => {
     const r = await next(e)
-    const text = e.text.trim()
-    const id = e.agentId
-    if (text) {
-      void (async () => {
-        const put = async (said: string, isNarrated: boolean) => {
-          const now = Date.now()
-          await update($, talk, prev => {
-            const cur = prev[id] ?? EMPTY_TALK
-            const log: Said[] = cur.say ? [...cur.log, { text: cur.say, at: cur.sayAt }].slice(-4) : cur.log
-            return { ...prev, [id]: { ...cur, say: said, sayAt: now, isNarrated, isFinal: true, log } }
-          })
-        }
-        try {
-          const p = await read($, prefs)
-          if (!p.narrate) {
-            await put(clip(oneLine(text), 240), false)
-            return
-          }
-          const res = await $.model.complete({
-            model: 'haiku',
-            effort: 'low',
-            maxTokens: 140,
-            timeoutMs: 15_000,
-            system: SIMPLE + ' If the report mentions a problem or something left undone, say so plainly.',
-            prompt:
-              `You just finished (status: ${e.status}). Your final report was:\n"""\n${clip(text, 4000)}\n"""\n\n` +
-              'In 1-2 short sentences (max 35 words), tell the person what you got done and anything they should know, in the simplest everyday words.',
-          })
-          if (res.isAnswered && res.text.trim()) {
-            await update($, narrator, n => ({
-              calls: n.calls + 1,
-              input: n.input + res.usage.input_tokens + res.usage.cache_read_input_tokens + res.usage.cache_creation_input_tokens,
-              output: n.output + res.usage.output_tokens,
-            }))
-            const said = clip(oneLine(res.text).replace(/^["“]|["”]$/g, ''), 260)
-            await put(said, true)
-          } else {
-            await put(clip(oneLine(text), 240), false)
-          }
-        } catch {
-          // narration is best-effort
-        }
-      })()
+    void wrapUp($, e.agentId, e.text.trim(), e.status)
+    return r
+  })
+
+  // A workflow's agents are in no `$.agent.list()`: each is put on the meter as it starts.
+  on('agent.spawn', async ($, e, next) => {
+    const r = await next(e)
+    try {
+      if (e.workflow && r.deny === undefined && r.agentId) {
+        const id = r.agentId
+        const now = Date.now()
+        const label = oneLine(e.description || '') || clip(oneLine(e.prompt || ''), 60) || `Workflow agent ${e.workflow.agentIndex}`
+        await update($, agents, old => ({
+          ...old,
+          [id]: {
+            id,
+            description: label,
+            model: r.model ?? e.model ?? e.parentModel ?? '',
+            status: 'running',
+            startTime: old[id]?.startTime ?? now,
+            input: old[id]?.input ?? 0,
+            output: old[id]?.output ?? 0,
+            cacheRead: old[id]?.cacheRead ?? 0,
+            cacheWrite: old[id]?.cacheWrite ?? 0,
+            usd: 0,
+            tokenCount: 0,
+            contextWindow: 0,
+            samples: old[id]?.samples ?? [],
+            workflow: true as const,
+            lastSeen: now,
+          },
+        }))
+      }
+    } catch {
+      // the meter never gets in a spawn's way
     }
     return r
   })
@@ -654,7 +757,7 @@ export const register: Register = on => {
     const liveRows = rows.filter(r => !DONE.has(r.status))
     const doneRows = rows.filter(r => DONE.has(r.status))
     const byModel = new Map<ModelKey, number>()
-    for (const r of rows) byModel.set(modelKey(r.model), (byModel.get(modelKey(r.model)) ?? 0) + r.usd)
+    for (const r of rows) if (!r.workflow) byModel.set(modelKey(r.model), (byModel.get(modelKey(r.model)) ?? 0) + r.usd)
     const sessionUsd = Math.max(sess.usd, tot.usd)
     // The main conversation, drawn as one more robot: its cost is what the agents did not spend.
     const mainRow: AgentRow = {
@@ -691,7 +794,7 @@ export const register: Register = on => {
           {rows.map(r => (
             <Box flexDirection="column" key={r.id}>
               <Text color={MODEL_COLOR[modelKey(r.model)]}>
-                {DONE.has(r.status) ? '✓' : '●'} {MODEL_NAME[modelKey(r.model)]} · {r.description} · {usd(r.usd)} ·{' '}
+                {DONE.has(r.status) ? '✓' : '●'} {MODEL_NAME[modelKey(r.model)]} · {r.description} · {r.workflow ? 'workflow' : usd(r.usd)} ·{' '}
                 {tok(totalIn(r))} in / {tok(r.output)} out
               </Text>
               {talks[r.id]?.say ? <Text dimColor>  “{talks[r.id]?.say}”</Text> : null}
@@ -844,7 +947,7 @@ export const register: Register = on => {
             </Box>
             <Box flexDirection="column" alignItems="flex-end" gap="xs">
               <Text weight="semibold" tabular>
-                {usd(r.usd)}
+                {r.workflow ? 'workflow' : usd(r.usd)}
               </Text>
               {done || idle ? (
                 <Text size="caption" dimColor tabular>
@@ -926,7 +1029,7 @@ export const register: Register = on => {
           {stat(
             'Agents',
             usd(tot.usd),
-            ratePerMin > 0.0005 ? `▲ ${usd(ratePerMin)}/min` : rows.length ? `${agentShare}% of session` : undefined,
+            ratePerMin > 0.0005 ? `▲ ${usd(ratePerMin)}/min` : rows.some(r => r.workflow) ? 'workflow agents not priced' : rows.length ? `${agentShare}% of session` : undefined,
           )}
           {stat('Agent tokens', tok(tot.inp + tot.out), rows.length ? `${tok(tot.inp)} in · ${tok(tot.out)} out` : undefined)}
         </Box>

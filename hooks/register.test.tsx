@@ -128,3 +128,38 @@ test('empty state', async $ => {
   expect(await ui.find({ type: 'Text', text: /No subagents yet/ })).toBeTruthy()
   await ui.unmount()
 })
+
+test('a workflow agent is put on the meter when it starts and ticked when its turn ends', async ($, on) => {
+  seed(on)
+  on('agent.spawn', () => ({ model: 'claude-fable-5-2', agentId: 'wf1' }))
+  on('turn.complete', () => ({ text: '' }))
+  await $.agent.spawn({
+    tool_use_id: 't1',
+    prompt: 'Review the search page for bugs',
+    description: 'review:bugs',
+    subagentType: 'workflow',
+    provider: { plugin: 'engine', tier: 'core' },
+    parentModel: 'claude-fable-5-2',
+    background: true,
+    fork: false,
+    workflow: { runId: 'wf_test01', agentIndex: 1 },
+  })
+  let ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /review:bugs/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /FINISHED · 1/ })).toBeTruthy()
+  await ui.unmount()
+
+  await $.turn.complete({
+    answer: '',
+    durationMs: 1000,
+    isAborted: false,
+    turnId: 'turn1',
+    agentId: 'wf1',
+    reason: 'answer',
+    usage: { input_tokens: 1000, output_tokens: 500, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, model: 'claude-fable-5-2' },
+  })
+  ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /FINISHED · 2/ })).toBeTruthy()
+  expect(await ui.find({ type: 'Text', text: /handed my result back/ })).toBeTruthy()
+  await ui.unmount()
+})

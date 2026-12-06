@@ -15,6 +15,10 @@ export type AgentRow = {
   contextWindow: number
   /** Recent tokenCount readings, oldest first: the activity sparkline. */
   samples: number[]
+  /** True for an agent a workflow script started: the engine lists none of those, so its row is kept by hand. */
+  workflow?: true
+  /** When a workflow agent last showed a sign of life. */
+  lastSeen?: number
 }
 
 export type Said = { text: string; at: number }
