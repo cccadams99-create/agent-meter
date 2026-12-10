@@ -61,3 +61,8 @@ plugin never reads half a file. The plugin delivers files in name order and remo
 `{"on": true}` means the window should be running. The plugin starts the app when it reads `true` and the
 app is not running; the app quits itself when it reads `false` (it checks once a second). The app's own
 Quit menu item writes `false` first, so the plugin does not start it again.
+
+## Opening a chat (added 1.4.1)
+
+A snapshot may carry `"host": "local_…"`, the Claude desktop app's own id for the chat (absent in a terminal).
+Double-clicking a chat's title opens `claude://code/continue?session=<host>`.

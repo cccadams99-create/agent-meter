@@ -29,7 +29,8 @@ little robot, so you can watch your agents work.
   main chat as a prompt of yours. (Workflow agents run to the end by themselves, so they take no replies.)
 - **Floating window (Mac):** tick **Floating window (all chats)**, or type `/agent-float`, and a small
   window opens in front of everything, on every desktop, showing the agents of every open Claude chat
-  with their costs. Click a row there to reply. Control+Option+M or the robot in the menu bar shows and
+  with their costs. Click a row there to reply. Double-click a chat's title to jump to that chat in the
+  Claude desktop app. Control+Option+M or the robot in the menu bar shows and
   hides it; untick the box, type `/agent-float` again, or choose Quit from the robot's menu to switch it
   off. The first switch-on builds the window on your Mac (about a minute; needs Apple's command line
   tools, `xcode-select --install`).

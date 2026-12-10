@@ -30,6 +30,8 @@ export type FloatSnapshot = {
   agentsUsd: number
   main: { model: string; color: string; status: 'working' | 'waiting'; say: string; usd: number }
   agents: FloatAgent[]
+  /** The Claude app's own id for this chat, when it runs inside the app: the window opens the chat by it. */
+  host?: string
 }
 export type FloatReply = { to: string; text: string }
 
@@ -106,6 +108,16 @@ export async function ensureApp($: EngineInterface, home: string): Promise<{ ok:
     return opened.exitCode === 0 ? { ok: true } : { ok: false, why: lastLine(opened.stderr) || 'the window did not open' }
   } catch (err) {
     return { ok: false, why: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+/** The Claude app's id for this chat ("local_…"), or '' in a terminal. Read from the environment the app starts Claude in. */
+export async function hostId($: EngineInterface): Promise<string> {
+  try {
+    const out = (await $.process.run(['/usr/bin/printenv', 'CLAUDE_CODE_HOST_SESSION_ID'])).stdout.trim()
+    return /^local_[A-Za-z0-9-]{1,64}$/.test(out) ? out : ''
+  } catch {
+    return ''
   }
 }
 

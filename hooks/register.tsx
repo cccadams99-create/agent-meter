@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import { ensureApp, floatHome, forget, isPlainId, isRunning, prepare, readSwitch, takeReplies, touchesFloat, writeSnapshot, writeSwitch } from './float'
+import { ensureApp, floatHome, forget, hostId, isPlainId, isRunning, prepare, readSwitch, takeReplies, touchesFloat, writeSnapshot, writeSwitch } from './float'
 import type { FloatAgent, FloatSnapshot, FloatStatus } from './float'
 import type { AgentRow, MainRow, NarratorUsage, Prefs, Said, SessionSpend, StepSum, Stuck, Talk } from '../types'
 
@@ -395,7 +395,7 @@ async function wrapUp($: EngineInterface, id: string, text: string, status: stri
 }
 
 // The floating window: where its folder is, and what this chat last wrote there.
-const float = { home: '', sid: '', folder: '', ready: '', isStarted: false, isBusy: false, lastCheck: 0, lastJson: '', lastWrite: 0, lastAlive: 0 }
+const float = { home: '', sid: '', folder: '', ready: '', isStarted: false, isBusy: false, lastCheck: 0, lastJson: '', lastWrite: 0, lastAlive: 0, host: '' }
 
 /** Sends the person's words to the main chat, as a prompt of theirs, or to one of its agents, as a message. */
 const deliver = async ($: EngineInterface, to: string, raw: string, isTyped: boolean): Promise<void> => {
@@ -520,6 +520,7 @@ const snapshot = async ($: EngineInterface, now: number): Promise<FloatSnapshot>
       usd: Math.max(0, sessionUsd - agentsUsd),
     },
     agents: list,
+    ...(float.host ? { host: float.host } : {}),
   }
 }
 
@@ -552,6 +553,7 @@ const floatTick = async ($: EngineInterface, now: number): Promise<void> => {
     if (float.ready !== sid) {
       await prepare($, float.home, sid)
       float.folder = base(await $.session.root())
+      float.host = await hostId($)
       float.ready = sid
     }
     // Started once, then looked in on every half minute: a window that died is opened again.

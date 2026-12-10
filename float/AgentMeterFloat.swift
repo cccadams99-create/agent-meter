@@ -189,6 +189,14 @@ struct Chat: Equatable, Identifiable {
     var agents: [AgentInfo]
     /// What the window lists under the main chat: single agents and folded groups, old finished ones left out.
     var rows: [RowItem]
+    /// The Claude app's own name for this chat ("local_…"), when the chat runs inside the app. Empty otherwise.
+    var host: String = ""
+
+    /// The link that brings this chat to the front in the Claude app.
+    var openURL: URL? {
+        guard host.range(of: "^local_[A-Za-z0-9-]{1,64}$", options: .regularExpression) != nil else { return nil }
+        return URL(string: "claude://code/continue?session=\(host)")
+    }
 
     var workingCount: Int {
         (main.status == .working ? 1 : 0) + agents.filter { $0.status == .working }.count
@@ -284,7 +292,8 @@ extension Chat {
             agentsUsd: max(0, jsonNumber(d["agentsUsd"]) ?? 0),
             main: main,
             agents: agents,
-            rows: buildRows(agents, now: now)
+            rows: buildRows(agents, now: now),
+            host: jsonString(d["host"]) ?? ""
         )
     }
 
@@ -876,7 +885,7 @@ struct RootView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(DragArea())
         // A dark wash over the blur keeps the text readable on top of bright windows.
-        .background(Color.black.opacity(0.38))
+        .background(Color(red: 0.075, green: 0.082, blue: 0.10))
         .overlay(
             RoundedRectangle(cornerRadius: Look.corner, style: .continuous)
                 .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
@@ -889,9 +898,9 @@ struct RootView: View {
 
 enum Look {
     static let corner: CGFloat = 14
-    static let defaultSize = NSSize(width: 340, height: 480)
+    static let defaultSize = NSSize(width: 420, height: 580)
     static let minSize = NSSize(width: 260, height: 130)
-    static let pillSize = NSSize(width: 300, height: 38)
+    static let pillSize = NSSize(width: 340, height: 42)
 }
 
 struct PillView: View {
@@ -901,13 +910,13 @@ struct PillView: View {
         HStack(spacing: 8) {
             RobotFace(color: Tint.brand, status: store.chats.contains { $0.workingCount > 0 } ? .working : .waiting, size: 20)
             Text(store.totals)
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: 14, weight: .medium))
                 .monospacedDigit()
                 .lineLimit(1)
                 .truncationMode(.tail)
             Spacer(minLength: 4)
             Image(systemName: "chevron.down")
-                .font(.system(size: 10, weight: .semibold))
+                .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 10)
@@ -931,7 +940,7 @@ struct FullView: View {
                 VStack(spacing: 8) {
                     RobotFace(color: Tint.waiting, status: .waiting, size: 34)
                     Text("No Claude chats are open.")
-                        .font(.system(size: 12))
+                        .font(.system(size: 14))
                         .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -969,9 +978,9 @@ struct HeaderView: View {
                 .allowsHitTesting(false)
             VStack(alignment: .leading, spacing: 1) {
                 Text("Agent Meter")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 15, weight: .semibold))
                 Text(store.totals)
-                    .font(.system(size: 11))
+                    .font(.system(size: 13))
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -995,7 +1004,7 @@ struct HeaderButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 10, weight: .bold))
+                .font(.system(size: 12, weight: .bold))
                 .foregroundStyle(.secondary)
                 .frame(width: 22, height: 22)
                 .background(Circle().fill(Color.white.opacity(0.1)))
@@ -1015,7 +1024,7 @@ struct MoreRow: View {
 
     var body: some View {
         Text(open ? "Show fewer" : "Show \(hidden) more \(hidden == 1 ? "agent" : "agents")")
-            .font(.system(size: 10.5, weight: .medium))
+            .font(.system(size: 12.5, weight: .medium))
             .foregroundStyle(.secondary)
             .padding(.horizontal, 6)
             .padding(.vertical, 5)
@@ -1037,20 +1046,20 @@ struct ChatCard: View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(chat.label)
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .layoutPriority(1)
                 if !chat.folder.isEmpty && chat.folder != chat.label {
                     Text(chat.folder)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.tertiary)
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
                 Spacer(minLength: 4)
                 Text(usd(chat.sessionUsd))
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 13, weight: .medium))
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
                     .fixedSize()
@@ -1058,6 +1067,9 @@ struct ChatCard: View {
             }
             .padding(.horizontal, 6)
             .padding(.bottom, 2)
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) { if let u = chat.openURL { NSWorkspace.shared.open(u) } }
+            .help(chat.openURL == nil ? "" : "Double-click to open this chat in Claude.")
 
             PersonRow(
                 target: ReplyTarget(sessionId: chat.id, to: "main", name: "the main chat"),
@@ -1091,7 +1103,7 @@ struct ChatCard: View {
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 8)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(0.06)))
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(0.085)))
     }
 }
 
@@ -1113,7 +1125,7 @@ struct AgentRow: View {
             canReply: agent.canReply,
             small: small
         )
-        .opacity(agent.status.isFinished ? 0.6 : 1)
+        .opacity(agent.status.isFinished ? 0.8 : 1)
     }
 }
 
@@ -1142,44 +1154,44 @@ struct PersonRow: View {
                 VStack(alignment: .leading, spacing: 1) {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(name)
-                            .font(.system(size: small ? 11.5 : 12, weight: .medium))
+                            .font(.system(size: small ? 13 : 14, weight: .medium))
                             .lineLimit(1)
                             .truncationMode(.tail)
                         Spacer(minLength: 4)
                         Text(costText)
-                            .font(.system(size: 11))
+                            .font(.system(size: 13))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                             .fixedSize()
                     }
                     HStack(alignment: .firstTextBaseline, spacing: 5) {
                         Text(statusLine)
-                            .font(.system(size: 10.5, weight: .medium))
+                            .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(Tint.of(status))
                             .lineLimit(1)
                         if !model.isEmpty {
                             Text(model)
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(.tertiary)
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
                         Spacer(minLength: 4)
                         if justSent {
                             Text("Sent ✓")
-                                .font(.system(size: 10.5, weight: .semibold))
+                                .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(Tint.done)
                                 .fixedSize()
                         } else if canReply {
                             Image(systemName: replying ? "xmark" : "arrowshape.turn.up.left.fill")
-                                .font(.system(size: 9))
-                                .foregroundStyle(replying ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary))
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(replying ? AnyShapeStyle(.secondary) : AnyShapeStyle(.secondary))
                         }
                     }
                     if !say.isEmpty {
                         Text(say)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
+                            .font(.system(size: 13))
+                            .foregroundStyle(Color.white.opacity(0.88))
+                            .lineLimit(6)
                             .fixedSize(horizontal: false, vertical: true)
                             .padding(.top, 1)
                     }
@@ -1219,7 +1231,7 @@ struct ReplyBox: View {
             HStack(alignment: .bottom, spacing: 6) {
                 TextField("Reply to \(target.name)…", text: $store.draft, axis: .vertical)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 12))
+                    .font(.system(size: 14))
                     .lineLimit(1 ... 4)
                     .focused($focused)
                     .accessibilityLabel("Reply to \(target.name)")
@@ -1227,8 +1239,8 @@ struct ReplyBox: View {
                     store.send()
                 } label: {
                     Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 16))
-                        .foregroundStyle(canSend ? AnyShapeStyle(Tint.brand) : AnyShapeStyle(.tertiary))
+                        .font(.system(size: 18))
+                        .foregroundStyle(canSend ? AnyShapeStyle(Tint.brand) : AnyShapeStyle(.secondary))
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSend)
@@ -1243,8 +1255,8 @@ struct ReplyBox: View {
                     .strokeBorder(Tint.brand.opacity(0.5), lineWidth: 1)
             )
             Text(store.sendProblem ?? "Enter sends · Esc cancels")
-                .font(.system(size: 10))
-                .foregroundStyle(store.sendProblem == nil ? AnyShapeStyle(.tertiary) : AnyShapeStyle(Tint.stopped))
+                .font(.system(size: 12))
+                .foregroundStyle(store.sendProblem == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(Tint.stopped))
                 .padding(.leading, 2)
         }
         .onAppear {
@@ -1278,30 +1290,30 @@ struct GroupRow: View {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(group.title)
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.system(size: 14, weight: .medium))
                             .lineLimit(1)
                             .truncationMode(.middle)
                         Spacer(minLength: 4)
                         Text(cost(group.usd, estimate: group.isEstimate))
-                            .font(.system(size: 11))
+                            .font(.system(size: 13))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                             .fixedSize()
                         Image(systemName: open ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(.tertiary)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
                             .frame(width: 10)
                     }
                     ProgressLine(done: group.done, stopped: group.stopped, total: group.total)
                     if !group.stageLine.isEmpty {
                         Text(group.stageLine)
-                            .font(.system(size: 10.5))
+                            .font(.system(size: 12.5))
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
                     }
                     if !group.noteLine.isEmpty {
                         Text(group.noteLine)
-                            .font(.system(size: 10.5, weight: .medium))
+                            .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(Tint.of(group.status))
                             .lineLimit(1)
                     }
@@ -1330,7 +1342,7 @@ struct GroupRow: View {
                 .padding(.leading, 14)
             }
         }
-        .opacity(group.isFinished ? 0.6 : 1)
+        .opacity(group.isFinished ? 0.8 : 1)
     }
 }
 
@@ -1534,13 +1546,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let f = panel.frame
         let size = store.collapsed ? expandedSize : f.size
         let full = NSRect(x: f.minX, y: f.maxY - size.height, width: size.width, height: size.height)
-        defaults.set(NSStringFromRect(full), forKey: "frame")
+        defaults.set(NSStringFromRect(full), forKey: "frame.v2")
         defaults.set(store.collapsed, forKey: "collapsed")
     }
 
     private func restoreFrame() {
         var frame = NSRect.zero
-        if let s = defaults.string(forKey: "frame") { frame = NSRectFromString(s) }
+        if let s = defaults.string(forKey: "frame.v2") { frame = NSRectFromString(s) }
         frame.size.width = max(frame.width, Look.minSize.width)
         frame.size.height = max(frame.height, Look.minSize.height)
 
@@ -1548,7 +1560,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let hit = screen.visibleFrame.intersection(frame)
             return hit.width >= 60 && hit.height >= 30
         }
-        if defaults.string(forKey: "frame") == nil || !onScreen {
+        if defaults.string(forKey: "frame.v2") == nil || !onScreen {
             let area = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
             frame = NSRect(
                 x: area.maxX - Look.defaultSize.width - 20, y: area.maxY - Look.defaultSize.height - 20,
