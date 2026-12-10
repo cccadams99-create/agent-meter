@@ -411,6 +411,8 @@ const deliver = async ($: EngineInterface, to: string, raw: string, isTyped: boo
       return
     }
     const name = clip((await read($, agents))[to]?.description ?? 'that agent', 40)
+    // Words from the person lift an earlier Stop: the agent may work again.
+    halted.delete(to)
     const sent = await $.session.send({ to: { agentId: to }, text })
     $.ui.toast(sent.isDelivered ? `💬 Sent to ${name}` : `Could not reach ${name}: ${clip(sent.reason, 80)}`, { timeoutMs: 8000 })
   } catch (err) {
@@ -499,6 +501,7 @@ const snapshot = async ($: EngineInterface, now: number): Promise<FloatSnapshot>
         startedAt: r.startTime,
         ...(DONE.has(r.status) ? { endedAt: r.endTime ?? now } : {}),
         canReply: !r.workflow,
+        canStop: !r.workflow && !DONE.has(r.status),
         ...(group ? { group } : {}),
         ...(group && r.stage ? { stage: r.stage } : {}),
       }
@@ -521,7 +524,36 @@ const snapshot = async ($: EngineInterface, now: number): Promise<FloatSnapshot>
     },
     agents: list,
     ...(float.host ? { host: float.host } : {}),
+    ...(sess.since !== undefined ? { since: sess.since } : {}),
   }
+}
+
+// Agents the person stopped from the floating window: every tool call they still try is refused.
+const halted = new Set<string>()
+const HALT_WORDS = 'The person pressed Stop for this agent in the Agent Meter window. Make no more tool calls: reply now with one line on what you finished.'
+
+/** Stops one agent the person pressed Stop on: the engine's own stop where it takes it, and no more tools either way. */
+const stopAgent = async ($: EngineInterface, id: string): Promise<void> => {
+  const row = (await read($, agents))[id]
+  if (!row || row.workflow || DONE.has(row.status)) return
+  halted.add(id)
+  const name = clip(row.description, 40)
+  let isStopped = false
+  try {
+    const r = (await $.tool.call({ tool: 'TaskStop', task_id: id } as never)) as { deny?: unknown; isError?: unknown }
+    // A refusal or an error both mean it is still running.
+    isStopped = r?.deny === undefined && r?.isError !== true
+  } catch {
+    // not a task the engine can stop by id: it is told to stop instead
+  }
+  if (!isStopped) {
+    try {
+      await $.session.send({ to: { agentId: id }, text: HALT_WORDS })
+    } catch {
+      // its next tool call is refused all the same
+    }
+  }
+  $.ui.toast(`⏹ Stopping ${name}`, { timeoutMs: 6000 })
 }
 
 /** Every two seconds: is the window on, this chat's snapshot for it, and the replies typed in it. */
@@ -530,6 +562,11 @@ const floatTick = async ($: EngineInterface, now: number): Promise<void> => {
   float.isBusy = true
   float.lastCheck = now
   try {
+    // When this chat began, noted once, window on or off. One already costing money when first noted began before the plugin
+    // could tell (0): the window then counts only what it adds from here on.
+    if ((await read($, session)).since === undefined) {
+      await update($, session, v => (v.since === undefined ? { ...v, since: v.usd > 0.25 ? 0 : now } : v))
+    }
     if (!float.home) float.home = await floatHome($)
     if (!float.home) return
     const isOn = await readSwitch($, float.home)
@@ -546,6 +583,9 @@ const floatTick = async ($: EngineInterface, now: number): Promise<void> => {
         await forget($, float.home, float.sid)
         // A new chat in the same window gets its own name from its own first prompt.
         await update($, main, m => (m.label ? { ...m, label: undefined } : m))
+        // Money carried over from before the /clear was counted under the old id: the window counts this
+        // one only from here on.
+        await update($, session, v => ({ ...v, since: 0 }))
       }
       float.sid = sid
       float.lastJson = ''
@@ -574,7 +614,12 @@ const floatTick = async ($: EngineInterface, now: number): Promise<void> => {
       float.lastJson = json
       float.lastWrite = now
     }
-    for (const reply of await takeReplies($, float.home, sid)) await deliver($, reply.to, reply.text, false)
+    for (const reply of await takeReplies($, float.home, sid)) {
+      if (reply.do === 'stop') {
+        // Only an agent can be stopped this way; a stop for anything else is dropped, never sent on as words.
+        if (reply.to !== MAIN) await stopAgent($, reply.to)
+      } else await deliver($, reply.to, reply.text, false)
+    }
   } catch {
     // the window is a mirror: the meter itself never depends on it
   } finally {
@@ -921,12 +966,15 @@ export const register: Register = on => {
     // could speak to any open chat, so Claude's own tools are kept out of them.
     {
       const call = e as unknown as Record<string, unknown>
-      const target = `${String(call.file_path ?? '')} ${String(call.command ?? '')} ${String(call.path ?? '')}`
+      const target = Object.values(call)
+        .filter((v): v is string => typeof v === 'string')
+        .join(' ')
       if (touchesFloat(target)) {
         return { deny: "Agent Meter: the floating window's reply and switch files are off limits to tools." }
       }
     }
     const id = e.agentId
+    if (id && halted.has(id)) return { deny: HALT_WORDS }
     if (id) {
       const input = e as unknown as Record<string, unknown>
       const action = describeCall(input)
@@ -1176,6 +1224,8 @@ export const register: Register = on => {
   // When an agent hands in its report, turn it into a plain-English wrap-up.
   on('agent.report', async ($, e, next) => {
     const r = await next(e)
+    // Its stopped run is over: a later run of the same agent may use tools again.
+    if (e.agentId) halted.delete(e.agentId)
     void wrapUp($, e.agentId, e.text.trim(), e.status)
     return r
   })

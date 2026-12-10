@@ -73,8 +73,12 @@ export type MainRow = {
   /** The chat's name in the floating window: its first prompt, clipped. */
   label?: string
 }
-/** `clearedUsd`: what workflow agents removed with Clear finished had cost. */
-export type SessionSpend = { usd: number; clearedUsd?: number }
+/**
+ * `clearedUsd`: what workflow agents removed with Clear finished had cost.
+ * `since`: when this chat began (ms), for the floating window's "today" total; 0 when it began before the
+ * plugin could tell.
+ */
+export type SessionSpend = { usd: number; clearedUsd?: number; since?: number }
 
 declare module 'claude-code' {
   interface PluginState {

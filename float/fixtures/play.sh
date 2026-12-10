@@ -16,6 +16,7 @@ refresh() {
     name=$(basename "$f")
     # Same files, with the times moved to "just now" (written whole, then renamed, as the plugin does).
     sed -e "s/\"updatedAt\": *[0-9]*/\"updatedAt\": $NOW/" \
+        -e "s/\"since\": *[0-9]*/\"since\": $((NOW - 600000))/" \
         -e "s/\"startedAt\": *[0-9]*/\"startedAt\": $((NOW - 300000))/g" \
         -e "s/\"endedAt\": *[0-9]*/\"endedAt\": $((NOW - 60000))/g" "$f" >"$OUT/$name.tmp" &&
       mv "$OUT/$name.tmp" "$OUT/$name"

@@ -86,6 +86,8 @@ struct AgentInfo: Equatable, Identifiable {
     var startedAt: Double?
     var endedAt: Double?
     var canReply: Bool
+    /// True when the plugin can stop this agent on request (not a workflow agent).
+    var canStop: Bool = false
     var group: String?
     var stage: String?
 
@@ -191,6 +193,8 @@ struct Chat: Equatable, Identifiable {
     var rows: [RowItem]
     /// The Claude app's own name for this chat ("local_…"), when the chat runs inside the app. Empty otherwise.
     var host: String = ""
+    /// When the chat began (ms), as far as its plugin knows; nil when it does not say.
+    var since: Double?
 
     /// The link that brings this chat to the front in the Claude app.
     var openURL: URL? {
@@ -278,6 +282,7 @@ extension Chat {
                 endedAt: jsonNumber(a["endedAt"]),
                 // Without a real id there is nobody to address, so no reply box.
                 canReply: realId != nil && (jsonBool(a["canReply"]) ?? false),
+                canStop: realId != nil && (jsonBool(a["canStop"]) ?? false),
                 group: group,
                 stage: stage
             ))
@@ -293,7 +298,8 @@ extension Chat {
             main: main,
             agents: agents,
             rows: buildRows(agents, now: now),
-            host: jsonString(d["host"]) ?? ""
+            host: jsonString(d["host"]) ?? "",
+            since: jsonNumber(d["since"])
         )
     }
 
@@ -386,7 +392,7 @@ enum Outbox {
 
     /// Writes one reply file as the contract says: `<name>.tmp` first, then renamed to `<name>.json`.
     @discardableResult
-    static func write(home: URL, sessionId: String, to: String, text: String) throws -> URL {
+    static func write(home: URL, sessionId: String, to: String, text: String, action: String? = nil) throws -> URL {
         let body = clean(text)
         guard !body.isEmpty else { throw OutboxError.emptyText }
         guard isSafeName(sessionId), !to.isEmpty else { throw OutboxError.badAddress }
@@ -403,7 +409,9 @@ enum Outbox {
         let at = Int64(stamp)
         let name = "\(at)-\(String(format: "%08x", UInt32.random(in: 0 ... UInt32.max)))"
 
-        let payload: [String: Any] = ["v": 1, "to": to, "text": body, "at": at]
+        var payload: [String: Any] = ["v": 1, "to": to, "text": body, "at": at]
+        // "do" names something other than a reply ("stop"); a plugin too old to know it sends the text instead.
+        if let action = action { payload["do"] = action }
         let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
         let tmp = dir.appendingPathComponent(name + ".tmp")
         let final = dir.appendingPathComponent(name + ".json")
@@ -441,6 +449,182 @@ enum FloatSwitch {
             try? fm.removeItem(at: tmp)
             try? data.write(to: file, options: .atomic)
         }
+    }
+}
+
+// MARK: - Today's spend (spend.json)
+
+/// What every chat has cost since midnight. A chat's own figure is its whole life, so the ledger keeps
+/// where each chat stood when the day (or the window's sight of it) began and counts only the growth.
+struct SpendLedger: Equatable {
+    struct Entry: Equatable {
+        var base: Double
+        var last: Double
+        /// Growth counted before the chat's figure started over (a resumed chat counts from zero again).
+        var banked: Double = 0
+        var today: Double { banked + max(0, last - base) }
+    }
+
+    var day = ""
+    var sessions: [String: Entry] = [:]
+    /// Earlier days' totals, by day name ("2026-12-08").
+    var history: [String: Double] = [:]
+    /// The day the "over your limit" alert last went off, so it sounds once a day.
+    var warnedDay = ""
+
+    static let historyDays = 14
+
+    var today: Double { sessions.values.reduce(0) { $0 + $1.today } }
+
+    static func dayName(_ ms: Double) -> String {
+        let f = DateFormatter()
+        f.calendar = Calendar(identifier: .gregorian)
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: Date(timeIntervalSince1970: ms / 1000))
+    }
+
+    static func dayStart(_ ms: Double) -> Double {
+        Calendar.current.startOfDay(for: Date(timeIntervalSince1970: ms / 1000)).timeIntervalSince1970 * 1000
+    }
+
+    /// A new day: yesterday's total goes into the history and every chat starts counting from where it stands.
+    mutating func roll(to newDay: String) {
+        guard newDay != day else { return }
+        if !day.isEmpty {
+            let total = today
+            // Added, not replaced: a clock or time-zone change can bring the same day round twice.
+            if total > 0 { history[day] = (history[day] ?? 0) + total }
+        }
+        // A chat that cost nothing all of the old day is forgotten; one seen again later counts from that moment.
+        sessions = sessions.filter { $0.value.today > 0 }.mapValues { Entry(base: $0.last, last: $0.last) }
+        day = newDay
+        for old in history.keys.sorted().dropLast(SpendLedger.historyDays) { history[old] = nil }
+    }
+
+    /// One chat's figure now. `since` is when the chat began, if its plugin says; `dayStart` is today's midnight.
+    mutating func note(id: String, usd: Double, since: Double?, dayStart: Double) {
+        let now = max(0, usd)
+        guard var e = sessions[id] else {
+            // First sight. Only a chat known to have begun today is counted from zero: anything else may have
+            // spent its money on an earlier day, so it counts from here on.
+            let isNewToday = since.map { $0 >= dayStart } ?? false
+            sessions[id] = Entry(base: isNewToday ? 0 : now, last: now)
+            return
+        }
+        if now + 0.0005 < e.last {
+            // The figure went down: the chat started over. What it had added today is kept.
+            e.banked = e.today
+            e.base = now
+        }
+        e.last = now
+        sessions[id] = e
+    }
+
+    var yesterday: Double? {
+        guard !day.isEmpty, let d = SpendLedger.date(day),
+              let y = Calendar(identifier: .gregorian).date(byAdding: .day, value: -1, to: d) else { return nil }
+        return history[SpendLedger.dayName(y.timeIntervalSince1970 * 1000)]
+    }
+
+    /// Today plus the six days before it.
+    var week: Double {
+        guard let d = SpendLedger.date(day) else { return today }
+        let cal = Calendar(identifier: .gregorian)
+        var sum = today
+        for back in 1 ... 6 {
+            if let y = cal.date(byAdding: .day, value: -back, to: d) {
+                sum += history[SpendLedger.dayName(y.timeIntervalSince1970 * 1000)] ?? 0
+            }
+        }
+        return sum
+    }
+
+    private static func date(_ name: String) -> Date? {
+        let f = DateFormatter()
+        f.calendar = Calendar(identifier: .gregorian)
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        // Noon, so adding or taking a day never slips across a clock change.
+        return f.date(from: name).map { $0.addingTimeInterval(12 * 3600) }
+    }
+
+    // Reading and writing
+
+    static func file(_ home: URL = Paths.home) -> URL { home.appendingPathComponent("spend.json") }
+
+    static func load(_ url: URL = SpendLedger.file()) -> SpendLedger {
+        var out = SpendLedger()
+        guard let data = try? Data(contentsOf: url),
+              let d = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return out }
+        let isDay: (String) -> Bool = { $0.range(of: "^[0-9]{4}-[0-9]{2}-[0-9]{2}$", options: .regularExpression) != nil }
+        if let day = jsonString(d["day"]), isDay(day) { out.day = day }
+        if let w = jsonString(d["warnedDay"]), isDay(w) { out.warnedDay = w }
+        for (id, raw) in (d["sessions"] as? [String: Any]) ?? [:] {
+            guard isSafeName(id), let e = raw as? [String: Any],
+                  let base = jsonNumber(e["base"]), let last = jsonNumber(e["last"]) else { continue }
+            out.sessions[id] = Entry(base: max(0, base), last: max(0, last), banked: max(0, jsonNumber(e["banked"]) ?? 0))
+        }
+        for (day, raw) in (d["history"] as? [String: Any]) ?? [:] {
+            if isDay(day), let n = jsonNumber(raw), n >= 0 { out.history[day] = n }
+        }
+        return out
+    }
+
+    func save(_ url: URL = SpendLedger.file()) {
+        let body: [String: Any] = [
+            "v": 1, "day": day, "warnedDay": warnedDay, "history": history,
+            "sessions": sessions.mapValues { ["base": $0.base, "last": $0.last, "banked": $0.banked] },
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys]) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+}
+
+/// "Today $12.40 of $20" and how worried to look about it.
+enum SpendLevel { case fine, near, over }
+
+func spendLevel(today: Double, limit: Double) -> SpendLevel {
+    guard limit > 0 else { return .fine }
+    if today >= limit { return .over }
+    return today >= limit * 0.8 ? .near : .fine
+}
+
+func todayLine(today: Double, limit: Double) -> String {
+    let spent = String(format: "$%.2f", min(max(0, today), Limits.usdCeiling))
+    return limit > 0 ? "Today \(spent) of $\(Int(limit))" : "Today \(spent)"
+}
+
+// MARK: - Alerts (what is worth a sound and a flash)
+
+enum AlertKind: Int, Comparable {
+    case finished = 1, stuck, overLimit, needsYou
+    static func < (a: AlertKind, b: AlertKind) -> Bool { a.rawValue < b.rawValue }
+}
+
+enum Alerts {
+    /// What changed between two looks at one chat. `before` is nil the first time the chat is seen: no alert,
+    /// since nothing happened while the window was watching.
+    static func kind(before: Chat?, after: Chat) -> AlertKind? {
+        guard let before = before else { return nil }
+        var found: AlertKind?
+        func raise(_ k: AlertKind) { found = max(found ?? k, k) }
+
+        if before.main.status == .working && after.main.status == .waiting { raise(.needsYou) }
+
+        let was = Dictionary(before.agents.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        var groupsDone = Set<String>()
+        for a in after.agents {
+            guard let old = was[a.id], old.status != a.status else { continue }
+            if a.status == .stuck { raise(.stuck) }
+            guard a.status.isFinished, !old.status.isFinished else { continue }
+            if let g = a.group { groupsDone.insert(g) } else { raise(.finished) }
+        }
+        // A big run sounds once, when its last agent ends, not once for every agent in it.
+        for g in groupsDone where after.agents.filter({ $0.group == g }).allSatisfy({ $0.status.isFinished }) {
+            raise(.finished)
+        }
+        return found
     }
 }
 
@@ -515,6 +699,145 @@ final class Store: ObservableObject {
     var onHide: (() -> Void)?
     var onReplyOpened: (() -> Void)?
     var onReplyClosed: (() -> Void)?
+    /// Something worth a sound just happened (the loudest thing, when several did at once).
+    var onAlert: ((AlertKind) -> Void)?
+
+    /// Chats with something new to look at, and until when (ms) their card stays lit.
+    @Published var flashUntil: [String: Double] = [:]
+    @Published var todayUsd: Double = 0
+    @Published var dailyLimit: Double = 0
+    @Published var soundsOn = true
+    @Published var spendHelp = ""
+    /// The row whose Stop was pressed once and waits for the second press.
+    @Published var stopAsk: String?
+    /// Rows told to stop, and until when (ms) they read "Stopping…".
+    @Published var stopping: [String: Double] = [:]
+    /// The row whose stop could not be written, for a few seconds.
+    @Published var stopFailed: String?
+    private var stopAskSeq = 0
+
+    var defaults: UserDefaults = .standard
+    private var ledger = SpendLedger()
+    private var savedLedger = SpendLedger()
+    private var ledgerSavedAt: Double = 0
+    private var ledgerLoaded = false
+    private var alertSeen: [String: Chat] = [:]
+
+    static let limitChoices: [Double] = [0, 5, 10, 20, 50, 100, 200]
+    static let flashMs: Double = 8_000
+
+    func loadSettings() {
+        soundsOn = defaults.object(forKey: "sounds") == nil ? true : defaults.bool(forKey: "sounds")
+        let l = defaults.double(forKey: "dailyLimit")
+        dailyLimit = l.isFinite && l > 0 ? l : 0
+    }
+
+    func setSounds(_ on: Bool) {
+        soundsOn = on
+        defaults.set(on, forKey: "sounds")
+    }
+
+    func setLimit(_ usd: Double) {
+        dailyLimit = max(0, usd)
+        defaults.set(dailyLimit, forKey: "dailyLimit")
+        // A new limit may be warned about again today.
+        if ledger.warnedDay == ledger.day { ledger.warnedDay = "" }
+    }
+
+    var spendLevelNow: SpendLevel { spendLevel(today: todayUsd, limit: dailyLimit) }
+    var todayText: String { todayLine(today: todayUsd, limit: dailyLimit) }
+    var isFlashing: Bool { !flashUntil.isEmpty }
+
+    /// Today's spend from the chats as they stand, and the once-a-day alert for going over the limit.
+    private func countSpend(_ live: [Chat], now: Double) -> Bool {
+        if !ledgerLoaded {
+            ledger = SpendLedger.load()
+            savedLedger = ledger
+            ledgerLoaded = true
+            // Read back on a later day: what the chats spent while the window was shut belongs to no day it
+            // can name, so every chat is met afresh and counts from here.
+            let today = SpendLedger.dayName(now)
+            if ledger.day != today {
+                ledger.roll(to: today)
+                ledger.sessions = [:]
+            }
+        }
+        ledger.roll(to: SpendLedger.dayName(now))
+        let start = SpendLedger.dayStart(now)
+        for c in live { ledger.note(id: c.id, usd: c.sessionUsd, since: c.since, dayStart: start) }
+
+        var wentOver = false
+        if dailyLimit > 0, ledger.today >= dailyLimit, ledger.warnedDay != ledger.day {
+            ledger.warnedDay = ledger.day
+            wentOver = true
+        }
+        let total = ledger.today
+        if abs(total - todayUsd) >= 0.005 || (total == 0) != (todayUsd == 0) { todayUsd = total }
+        var help = "What all your chats have cost since midnight."
+        if let y = ledger.yesterday { help += String(format: " Yesterday $%.2f.", y) }
+        help += String(format: " Last 7 days $%.2f.", ledger.week)
+        if help != spendHelp { spendHelp = help }
+
+        // Saved when it changed, at most every 5 seconds (at once for a new day or a warning).
+        if ledger != savedLedger,
+           now - ledgerSavedAt >= 5_000 || ledger.day != savedLedger.day || ledger.warnedDay != savedLedger.warnedDay {
+            ledger.save()
+            savedLedger = ledger
+            ledgerSavedAt = now
+        }
+        return wentOver
+    }
+
+    /// Lights the cards of chats where something happened and says what the loudest thing was.
+    private func raiseAlerts(_ byId: [String: Chat], wentOver: Bool, now: Double) {
+        var loudest: AlertKind? = wentOver ? .overLimit : nil
+        var lit = flashUntil.filter { $0.value > now && byId[$0.key] != nil }
+        for (id, c) in byId {
+            if let k = Alerts.kind(before: alertSeen[id], after: c) {
+                loudest = max(loudest ?? k, k)
+                lit[id] = now + Store.flashMs
+            }
+        }
+        alertSeen = byId
+        if lit != flashUntil { flashUntil = lit }
+        if let k = loudest { onAlert?(k) }
+
+        let rows = Set(byId.values.flatMap { c in
+            c.agents.filter { !$0.status.isFinished }.map { c.id + "|" + $0.id }
+        })
+        let still = stopping.filter { $0.value > now && rows.contains($0.key) }
+        if still != stopping { stopping = still }
+        if let ask = stopAsk, !rows.contains(ask) { stopAsk = nil }
+    }
+
+    /// First press asks "Stop?", the second within a few seconds sends it.
+    func pressStop(_ target: ReplyTarget) {
+        let key = target.key
+        guard stopping[key] == nil else { return }
+        if stopFailed == key { stopFailed = nil }
+        guard stopAsk == key else {
+            stopAskSeq += 1
+            let seq = stopAskSeq
+            stopAsk = key
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+                if self?.stopAskSeq == seq, self?.stopAsk == key { self?.stopAsk = nil }
+            }
+            return
+        }
+        stopAsk = nil
+        do {
+            try Outbox.write(
+                home: Paths.home, sessionId: target.sessionId, to: target.to,
+                text: "Please stop now, and tell me in one line what you finished.", action: "stop")
+            stopping[key] = nowMs() + 20_000
+            if reply == target { closeReply() }
+        } catch {
+            stopFailed = key
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+                if self?.stopFailed == key { self?.stopFailed = nil }
+            }
+        }
+    }
 
     private var order: [String] = []
     private var lastSeen: [String: Chat] = [:]
@@ -583,6 +906,10 @@ final class Store: ObservableObject {
 
         let next = order.compactMap { byId[$0] }
         if next != chats { chats = next }
+
+        // Only chats read fresh this second count: a copy kept on screen through a bad read says nothing new.
+        let wentOver = countSpend(scan.live, now: now)
+        raiseAlerts(byId, wentOver: wentOver, now: now)
 
         if let r = reply, !canStillReply(r, in: byId) { closeReply() }
     }
@@ -658,6 +985,14 @@ enum Tint {
     static let done = Color(hex: "#4ADE80")
     static let stopped = Color(hex: "#F87171")
     static let waiting = Color(hex: "#94A3B8")
+
+    static func of(_ l: SpendLevel) -> Color {
+        switch l {
+        case .fine: return Color.secondary
+        case .near: return stuck
+        case .over: return stopped
+        }
+    }
 
     static func of(_ s: Status) -> Color {
         switch s {
@@ -888,7 +1223,8 @@ struct RootView: View {
         .background(Color(red: 0.075, green: 0.082, blue: 0.10))
         .overlay(
             RoundedRectangle(cornerRadius: Look.corner, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                .strokeBorder(store.isFlashing ? Tint.brand.opacity(0.9) : Color.white.opacity(0.14), lineWidth: store.isFlashing ? 2 : 1)
+                .animation(.easeInOut(duration: 0.25), value: store.isFlashing)
                 .allowsHitTesting(false)
         )
         .environment(\.colorScheme, .dark)
@@ -984,15 +1320,49 @@ struct HeaderView: View {
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                Text(store.todayText)
+                    .font(.system(size: 13, weight: store.spendLevelNow == .fine ? .regular : .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(Tint.of(store.spendLevelNow))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
             }
+            // Clicks fall through to the drag area behind, so the window moves by its title.
             .allowsHitTesting(false)
             Spacer(minLength: 4)
+            SettingsMenu()
             HeaderButton(symbol: "chevron.up", help: "Shrink to a small bar") { store.onSetCollapsed?(true) }
             HeaderButton(symbol: "xmark", help: "Hide this window. Control+Option+M brings it back.") { store.onHide?() }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .background(DragArea())
+    }
+}
+
+/// The gear: sounds on or off, and the daily limit.
+struct SettingsMenu: View {
+    @EnvironmentObject var store: Store
+
+    var body: some View {
+        Menu {
+            Toggle("Sounds", isOn: Binding(get: { store.soundsOn }, set: { store.setSounds($0) }))
+            Picker("Daily limit", selection: Binding(get: { store.dailyLimit }, set: { store.setLimit($0) })) {
+                ForEach(Store.limitChoices, id: \.self) { v in
+                    Text(v > 0 ? "$\(Int(v)) a day" : "No limit").tag(v)
+                }
+            }
+        } label: {
+            Image(systemName: store.soundsOn ? "gearshape.fill" : "bell.slash.fill")
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(.secondary)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .frame(width: 22, height: 22)
+        .background(Circle().fill(Color.white.opacity(0.1)))
+        .help("Sounds and daily limit. " + store.spendHelp)
+        .accessibilityLabel("Sounds and daily limit")
     }
 }
 
@@ -1103,8 +1473,17 @@ struct ChatCard: View {
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 8)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(0.085)))
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(lit ? 0.14 : 0.085)))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Tint.brand.opacity(lit ? 0.95 : 0), lineWidth: 2)
+                .allowsHitTesting(false)
+        )
+        .animation(.easeInOut(duration: 0.25), value: lit)
     }
+
+    /// True for a few seconds after something happened in this chat.
+    private var lit: Bool { store.flashUntil[chat.id] != nil }
 }
 
 struct AgentRow: View {
@@ -1123,6 +1502,7 @@ struct AgentRow: View {
             costText: cost(agent.usd, estimate: agent.isEstimate),
             say: agent.say,
             canReply: agent.canReply,
+            canStop: agent.canStop && !agent.status.isFinished,
             small: small
         )
         .opacity(agent.status.isFinished ? 0.8 : 1)
@@ -1141,8 +1521,11 @@ struct PersonRow: View {
     let costText: String
     let say: String
     let canReply: Bool
+    var canStop = false
     var small = false
 
+    private var askingStop: Bool { store.stopAsk == target.key }
+    private var isStopping: Bool { store.stopping[target.key] != nil }
     private var replying: Bool { store.reply == target }
     private var justSent: Bool { store.sentKey == target.key }
 
@@ -1176,6 +1559,43 @@ struct PersonRow: View {
                                 .lineLimit(1)
                         }
                         Spacer(minLength: 4)
+                        if canStop && store.stopFailed == target.key {
+                            Text("Didn't stop. Try again")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(Tint.stopped)
+                                .fixedSize()
+                        }
+                        if canStop && isStopping {
+                            Text("Stopping…")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(Tint.stopped)
+                                .fixedSize()
+                        } else if canStop {
+                            Button {
+                                store.pressStop(target)
+                            } label: {
+                                Group {
+                                    if askingStop {
+                                        Text("Stop?")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundStyle(Color.white)
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 2)
+                                            .background(Capsule().fill(Tint.stopped.opacity(0.85)))
+                                    } else {
+                                        Image(systemName: "stop.circle.fill")
+                                            .font(.system(size: 14))
+                                            .foregroundStyle(Tint.stopped.opacity(0.85))
+                                            .frame(width: 20, height: 18)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .fixedSize()
+                            .help(askingStop ? "Click again to stop \(target.name)" : "Stop \(target.name)")
+                            .accessibilityLabel(askingStop ? "Confirm stopping \(target.name)" : "Stop \(target.name)")
+                        }
                         if justSent {
                             Text("Sent ✓")
                                 .font(.system(size: 12.5, weight: .semibold))
@@ -1429,6 +1849,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.onHide = { [weak self] in self?.hideWindow() }
         store.onReplyOpened = { [weak self] in self?.panel.makeKey() }
         store.onReplyClosed = { [weak self] in self?.giveKeyboardBack() }
+        store.onAlert = { [weak self] kind in self?.play(kind) }
+        store.defaults = defaults
+        store.loadSettings()
 
         store.refresh()
         restoreFrame()
@@ -1627,6 +2050,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         syncVisible()
     }
 
+    // MARK: Sounds
+
+    private var lastSoundAt: Double = 0
+    private var lastSoundKind: AlertKind = .finished
+
+    /// One short system sound for what just happened; never two on top of each other.
+    private func play(_ kind: AlertKind) {
+        guard store.soundsOn else { return }
+        // A test run stays quiet unless it asks for sound.
+        if Paths.override != nil && ProcessInfo.processInfo.environment["AGENT_METER_SOUND"] == nil { return }
+        let now = nowMs()
+        // A louder thing right after a quieter one is still heard.
+        guard now - lastSoundAt >= 1_500 || kind > lastSoundKind else { return }
+        lastSoundAt = now
+        lastSoundKind = kind
+        let name: String
+        switch kind {
+        case .needsYou: name = "Glass"
+        case .finished: name = "Pop"
+        case .stuck, .overLimit: name = "Purr"
+        }
+        NSSound(named: NSSound.Name(name))?.play()
+    }
+
     // MARK: Menu bar
 
     private func buildStatusItem() {
@@ -1660,6 +2107,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         toggle.target = self
         menu.addItem(toggle)
         menu.addItem(.separator())
+        let sounds = NSMenuItem(title: "Sounds", action: #selector(menuSounds), keyEquivalent: "")
+        sounds.target = self
+        sounds.state = store.soundsOn ? .on : .off
+        menu.addItem(sounds)
+        let limit = NSMenuItem(title: "Daily limit", action: nil, keyEquivalent: "")
+        let limits = NSMenu()
+        for v in Store.limitChoices {
+            let item = NSMenuItem(title: v > 0 ? "$\(Int(v)) a day" : "No limit", action: #selector(menuLimit(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = Int(v)
+            item.state = store.dailyLimit == v ? .on : .off
+            limits.addItem(item)
+        }
+        limit.submenu = limits
+        menu.addItem(limit)
+        menu.addItem(.separator())
         let quit = NSMenuItem(title: "Quit Agent Meter window", action: #selector(menuQuit), keyEquivalent: "")
         quit.target = self
         menu.addItem(quit)
@@ -1667,6 +2130,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func menuToggle() { toggleWindow() }
+
+    @objc private func menuSounds() { store.setSounds(!store.soundsOn) }
+
+    @objc private func menuLimit(_ sender: NSMenuItem) { store.setLimit(Double(sender.tag)) }
 
     @objc private func menuQuit() {
         // "Off" is written first, so the plugin does not start the window again.
@@ -1911,6 +2378,71 @@ enum SelfTest {
         refused = false
         do { try Outbox.write(home: home, sessionId: "../abc", to: "main", text: "hi") } catch { refused = true }
         check(refused, "a reply cannot be written outside the outbox")
+
+        // 5b. A stop is a reply file with one more field, so an older plugin still passes the words on.
+        do {
+            let stop = try Outbox.write(home: home, sessionId: "abc", to: "a1", text: "Please stop now.", action: "stop")
+            let d = try JSONSerialization.jsonObject(with: Data(contentsOf: stop)) as? [String: Any] ?? [:]
+            check(d["do"] as? String == "stop" && d["to"] as? String == "a1" && d["text"] as? String == "Please stop now.",
+                  "a stop names the agent and says do: stop")
+        } catch {
+            check(false, "writing a stop: \(error)")
+        }
+        let stoppable = Chat.parse(Data("{\"updatedAt\":1,\"agents\":[{\"id\":\"a1\",\"canStop\":true},{\"canStop\":true},{\"id\":\"a2\"}]}".utf8), fallbackId: "s", now: now)
+        check(stoppable?.agents.map { $0.canStop } == [true, false, false], "only an agent with an id that says so can be stopped")
+
+        // 5c. Today's spend counts growth since midnight, not a chat's whole life.
+        var led = SpendLedger()
+        let noon = 1_765_300_000_000.0
+        let midnight = SpendLedger.dayStart(noon)
+        led.roll(to: "2026-12-09")
+        led.note(id: "new", usd: 2, since: midnight + 1000, dayStart: midnight)
+        led.note(id: "old", usd: 40, since: midnight - 5000, dayStart: midnight)
+        led.note(id: "unknown", usd: 7, since: nil, dayStart: midnight)
+        check(abs(led.today - 2) < 1e-9, "a chat begun today counts in full; older or unknown ones count from now: \(led.today)")
+        led.note(id: "old", usd: 41.5, since: midnight - 5000, dayStart: midnight)
+        led.note(id: "new", usd: 3, since: midnight + 1000, dayStart: midnight)
+        check(abs(led.today - 4.5) < 1e-9, "growth is added: \(led.today)")
+        led.note(id: "new", usd: 0.25, since: midnight + 1000, dayStart: midnight)
+        led.note(id: "new", usd: 1.25, since: midnight + 1000, dayStart: midnight)
+        check(abs(led.today - 5.5) < 1e-9, "a chat whose figure starts over keeps what it had added: \(led.today)")
+        led.roll(to: "2026-12-10")
+        check(led.today == 0 && abs((led.history["2026-12-09"] ?? 0) - 5.5) < 1e-9 && abs((led.yesterday ?? 0) - 5.5) < 1e-9,
+              "a new day starts at zero and remembers yesterday")
+        check(led.sessions["unknown"] == nil && led.sessions["old"] != nil, "a chat that cost nothing all day is forgotten")
+        led.note(id: "old", usd: 42, since: midnight - 5000, dayStart: midnight + 86_400_000)
+        check(abs(led.today - 0.5) < 1e-9 && abs(led.week - 6) < 1e-9, "the next day counts only its own growth: \(led.today), week \(led.week)")
+        for i in 0 ..< 20 { led.history[String(format: "2026-11-%02d", i + 1)] = 1 }
+        led.roll(to: "2026-12-11")
+        check(led.history.count == SpendLedger.historyDays, "only the last \(SpendLedger.historyDays) days are kept")
+        let ledFile = home.appendingPathComponent("spend.json")
+        led.warnedDay = "2026-12-11"
+        led.save(ledFile)
+        check(SpendLedger.load(ledFile) == led, "the ledger reads back as it was written")
+        try? Data("{\"day\":\"../x\",\"sessions\":{\"../a\":{\"base\":1,\"last\":2},\"ok\":{\"base\":\"x\"}},\"history\":[1]}".utf8).write(to: ledFile)
+        check(SpendLedger.load(ledFile) == SpendLedger(), "a damaged ledger is read as empty")
+        check(spendLevel(today: 5, limit: 0) == .fine && spendLevel(today: 7.9, limit: 10) == .fine
+            && spendLevel(today: 8, limit: 10) == .near && spendLevel(today: 10, limit: 10) == .over, "near at 80% of the limit, over at 100%")
+        check(todayLine(today: 12.4, limit: 20) == "Today $12.40 of $20" && todayLine(today: 0, limit: 0) == "Today $0.00",
+              "today line reads \"\(todayLine(today: 12.4, limit: 20))\"")
+
+        // 5d. Alerts: only for what changed while watching.
+        func chat(main: Status, _ list: [AgentInfo]) -> Chat {
+            Chat(id: "c", label: "c", folder: "", updatedAt: now, sessionUsd: 0, agentsUsd: 0,
+                 main: MainInfo(model: "", color: "", status: main, say: "", usd: 0), agents: list, rows: [])
+        }
+        check(Alerts.kind(before: nil, after: chat(main: .waiting, [agent("a", .done)])) == nil, "a chat seen for the first time makes no sound")
+        check(Alerts.kind(before: chat(main: .working, []), after: chat(main: .waiting, [])) == .needsYou, "the main chat going quiet means it is your turn")
+        check(Alerts.kind(before: chat(main: .waiting, []), after: chat(main: .waiting, [])) == nil, "nothing changed, no alert")
+        check(Alerts.kind(before: chat(main: .working, [agent("a", .working)]), after: chat(main: .working, [agent("a", .done)])) == .finished, "an agent finishing is an alert")
+        check(Alerts.kind(before: chat(main: .working, [agent("a", .working)]), after: chat(main: .working, [agent("a", .stuck)])) == .stuck, "an agent getting stuck is an alert")
+        check(Alerts.kind(before: chat(main: .working, [agent("a", .working)]), after: chat(main: .waiting, [agent("a", .done)])) == .needsYou, "your turn outranks an agent finishing")
+        check(Alerts.kind(before: chat(main: .working, []), after: chat(main: .working, [agent("a", .done)])) == nil, "an agent first seen already finished makes no sound")
+        let half = [agent("g1", .working, group: "Run"), agent("g2", .working, group: "Run")]
+        let one = [agent("g1", .done, group: "Run"), agent("g2", .working, group: "Run")]
+        let both = [agent("g1", .done, group: "Run"), agent("g2", .stopped, group: "Run")]
+        check(Alerts.kind(before: chat(main: .working, half), after: chat(main: .working, one)) == nil, "a big run stays quiet while agents are still going")
+        check(Alerts.kind(before: chat(main: .working, one), after: chat(main: .working, both)) == .finished, "and sounds once when its last agent ends")
 
         // 6. The on/off switch.
         check(FloatSwitch.read(home.appendingPathComponent("float.json")) == nil, "a missing float.json means \"stay as you are\"")

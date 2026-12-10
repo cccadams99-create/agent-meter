@@ -30,7 +30,10 @@ little robot, so you can watch your agents work.
 - **Floating window (Mac):** tick **Floating window (all chats)**, or type `/agent-float`, and a small
   window opens in front of everything, on every desktop, showing the agents of every open Claude chat
   with their costs. Click a row there to reply. Double-click a chat's title to jump to that chat in the
-  Claude desktop app. Control+Option+M or the robot in the menu bar shows and
+  Claude desktop app. The card of a chat lights up, with a short sound, when it is your turn, when an
+  agent finishes, or when one looks stuck. The header shows what all your chats have cost today; the gear
+  sets a daily limit (the figure turns amber near it and red past it) and switches the sounds off. The
+  red Stop on an agent's row, pressed twice, stops that agent. Control+Option+M or the robot in the menu bar shows and
   hides it; untick the box, type `/agent-float` again, or choose Quit from the robot's menu to switch it
   off. The first switch-on builds the window on your Mac (about a minute; needs Apple's command line
   tools, `xcode-select --install`).

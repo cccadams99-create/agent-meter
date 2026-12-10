@@ -17,6 +17,8 @@ export type FloatAgent = {
   startedAt: number
   endedAt?: number
   canReply: boolean
+  /** True when the window may ask for this agent to be stopped. */
+  canStop: boolean
   group?: string
   stage?: string
 }
@@ -32,8 +34,11 @@ export type FloatSnapshot = {
   agents: FloatAgent[]
   /** The Claude app's own id for this chat, when it runs inside the app: the window opens the chat by it. */
   host?: string
+  /** When the chat began (ms); 0 when that is not known. The window counts a chat begun today in full. */
+  since?: number
 }
-export type FloatReply = { to: string; text: string }
+/** `do: 'stop'` asks for the agent in `to` to be stopped; without it the text is a reply. */
+export type FloatReply = { to: string; text: string; do?: 'stop' }
 
 const APP = 'AgentMeterFloat'
 /** A reply older than this was typed for a moment that has passed: it is thrown away, not sent late. */
@@ -43,7 +48,22 @@ const REPLY_MAX_AGE_MS = 2 * 60_000
 export const isPlainId = (id: string) => /^[A-Za-z0-9_-]{1,128}$/.test(id)
 
 /** True for a path or command a tool should not touch: the folder replies and the switch live in. */
-export const touchesFloat = (text: string) => /agent-meter\/(outbox|float\.json)/.test(text)
+export const touchesFloat = (text: string) =>
+  // The files by their path, or the shared folder named and then either of them (a `cd` there, then a write).
+  /agent-meter\/(outbox|float\.json)/.test(text) || /\.claude\/agent-meter(?![\w-])[\s\S]*(outbox|float\.json)/.test(text)
+
+/** True when dotted version `a` is lower than `b`; false when either is not plain numbers (then they just differ). */
+export const isOlder = (a: string, b: string): boolean => {
+  const parse = (v: string) => (/^\d+(\.\d+)*$/.test(v) ? v.split('.').map(Number) : undefined)
+  const x = parse(a)
+  const y = parse(b)
+  if (!x || !y) return a !== b
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const d = (x[i] ?? 0) - (y[i] ?? 0)
+    if (d !== 0) return d < 0
+  }
+  return false
+}
 
 /** The shared folder: `~/.claude/agent-meter`, or wherever AGENT_METER_HOME says (tests). Empty when neither is known. */
 export async function floatHome($: EngineInterface): Promise<string> {
@@ -92,7 +112,8 @@ export async function ensureApp($: EngineInterface, home: string): Promise<{ ok:
     } catch {
       // not built yet
     }
-    if (have !== version) {
+    // A chat still on an older copy of the plugin never builds its older window over a newer one.
+    if (!have || isOlder(have, version)) {
       // build.sh takes turns with any other chat building at the same moment, and skips a build already done.
       const built = await $.process.run(['/bin/sh', `${$.plugin.root}/float/build.sh`, version], { timeoutMs: 600_000 })
       if (built.exitCode !== 0) {
@@ -181,12 +202,12 @@ export async function takeReplies($: EngineInterface, home: string, sessionId: s
     let reply: FloatReply | undefined
     try {
       const v: unknown = JSON.parse(await $.fs.read(mine))
-      const o = (typeof v === 'object' && v !== null ? v : {}) as { to?: unknown; text?: unknown }
+      const o = (typeof v === 'object' && v !== null ? v : {}) as { to?: unknown; text?: unknown; do?: unknown }
       const text = typeof o.text === 'string' ? o.text.trim().slice(0, 4000) : ''
       // The file's name starts with when it was written.
       const at = Number.parseInt(name, 10)
       const isFresh = Number.isFinite(at) && now - at < REPLY_MAX_AGE_MS && at - now < 60_000
-      if (typeof o.to === 'string' && o.to && text && isFresh) reply = { to: o.to, text }
+      if (typeof o.to === 'string' && o.to && text && isFresh) reply = { to: o.to, text, ...(o.do === 'stop' ? { do: 'stop' as const } : {}) }
     } catch {
       // not a reply
     }
