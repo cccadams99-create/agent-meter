@@ -1,0 +1,11 @@
+{
+  "v": 1,
+  "sessionId": "demo-quiet",
+  "label": "Draft the weekly report",
+  "folder": "Notes",
+  "updatedAt": 1765300000000,
+  "sessionUsd": 0,
+  "agentsUsd": 0,
+  "main": { "model": "Fable", "color": "#EC4899", "status": "waiting", "say": "The draft is ready. Want me to send it?", "usd": 0 },
+  "agents": []
+}

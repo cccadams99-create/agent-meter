@@ -18,6 +18,21 @@ little robot, so you can watch your agents work.
   **Show main agent** to hide it.
 - **Details:** open any agent's card to see how full its memory is, a token breakdown, which files
   it changed and what it said earlier.
+- **Big runs in one card:** when a workflow starts four or more agents, they fold into one card with a
+  progress bar and a count per stage ("Review · 5 of 8 done"). Press **Show all robots** to see each one.
+- **Workflow agents are priced:** each one shows an estimated cost (marked ≈), worked out from the tokens
+  it used at list prices, live as it works.
+- **Stuck detector:** a robot looks worried, its card turns amber and you get a toast when an agent has
+  shown no sign of life for 4 minutes while it isn't waiting on a step or on your OK, or makes the same
+  exact step four times in a row.
+- **Reply to an agent:** press **Reply** on any card, type, press Enter. It goes to that agent, or to the
+  main chat as a prompt of yours. (Workflow agents run to the end by themselves, so they take no replies.)
+- **Floating window (Mac):** tick **Floating window (all chats)**, or type `/agent-float`, and a small
+  window opens in front of everything, on every desktop, showing the agents of every open Claude chat
+  with their costs. Click a row there to reply. Control+Option+M or the robot in the menu bar shows and
+  hides it; untick the box, type `/agent-float` again, or choose Quit from the robot's menu to switch it
+  off. The first switch-on builds the window on your Mac (about a minute; needs Apple's command line
+  tools, `xcode-select --install`).
 - **Notifications:** a toast when an agent finishes, and when your agents pass $1, $5, $10 and so on.
 - **Status line:** how many agents are working and what they've spent.
 
@@ -50,6 +65,8 @@ app's Code tab.
 - The speech bubbles use small Haiku calls, which count toward your Claude usage. They only run
   while subagents are working.
 - Costs are the same estimates Claude Code's `/cost` shows, not a bill.
+- Costs marked ≈ (workflow agents) are the meter's own estimate from token counts at list prices, so they
+  can be a little off, and are no bill either.
 
 ## License
 

@@ -19,7 +19,18 @@ export type AgentRow = {
   workflow?: true
   /** When a workflow agent last showed a sign of life. */
   lastSeen?: number
+  /** The workflow run that started it, and the stage its label names (the part before a colon), if any. */
+  run?: string
+  stage?: string
+  /** What the steps of its turn in progress have added so far, replaced by the turn's own total when it ends. */
+  turn?: StepSum
 }
+
+/** Tokens and estimated dollars summed over model responses. */
+export type StepSum = { input: number; output: number; cacheRead: number; cacheWrite: number; usd: number }
+
+/** Why an agent might be stuck, and since when it has looked that way. */
+export type Stuck = { why: 'quiet' | 'loop'; since: number }
 
 export type Said = { text: string; at: number }
 
@@ -35,10 +46,15 @@ export type Talk = {
   actionAt: number
   steps: number
   files: string[]
+  /** The latest tool, a fingerprint of its call (empty for a call made to wait), and how many times in a row that same call was made. */
+  tool?: string
+  sig?: string
+  repeats?: number
 }
 
 export type NarratorUsage = { calls: number; input: number; output: number }
-export type Prefs = { narrate: boolean; showMain: boolean; open: Record<string, boolean> }
+/** `float`: whether the floating window (all chats, in front of everything) is switched on. */
+export type Prefs = { narrate: boolean; showMain: boolean; open: Record<string, boolean>; float?: boolean }
 
 /** The main conversation: the Claude the person is talking to. */
 export type MainRow = {
@@ -54,8 +70,11 @@ export type MainRow = {
   tokenCount: number
   contextWindow: number
   samples: number[]
+  /** The chat's name in the floating window: its first prompt, clipped. */
+  label?: string
 }
-export type SessionSpend = { usd: number }
+/** `clearedUsd`: what workflow agents removed with Clear finished had cost. */
+export type SessionSpend = { usd: number; clearedUsd?: number }
 
 declare module 'claude-code' {
   interface PluginState {
@@ -66,6 +85,7 @@ declare module 'claude-code' {
       prefs: Shaped<Prefs>
       session: Shaped<SessionSpend>
       main: Shaped<MainRow>
+      stuck: Shaped<Record<string, Stuck>>
     }
   }
 }
